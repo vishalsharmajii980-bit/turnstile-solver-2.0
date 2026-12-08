@@ -421,9 +421,24 @@ def _parse_solve(p: dict):
 
 def _parse_challenge(p: dict):
     siteurl = (p.get("siteurl") or "")
+    # FIX(reputation): optional per-request egress proxy — the shared warm
+    # browser always dials from the server's own IP, which Cloudflare may
+    # hard-challenge (datacenter reputation). Callers that hold a
+    # residential exit can now pass it per solve: {"siteurl":…, "proxy":
+    # "http://host:port"} and a short-lived camoufox dials through it.
+    proxy = (p.get("proxy") or "")
+    if isinstance(proxy, str):
+        proxy = proxy.strip()
+    else:
+        raise ValueError("proxy must be a string")
+    if proxy:
+        pu = urlparse(proxy)
+        if pu.scheme not in ("http", "https", "socks5", "socks5h") or not pu.hostname:
+            raise ValueError("proxy must be http/https/socks5://host:port")
 
     def run(rid, timeout):
-        return solve_challenge_async(siteurl, req_id=rid, timeout=timeout)
+        return solve_challenge_async(siteurl, req_id=rid, timeout=timeout,
+                                     proxy=proxy or None)
     return siteurl, "", run
 
 

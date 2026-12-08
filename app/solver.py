@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from typing import Awaitable, Callable, Optional
 from urllib.parse import urlparse
@@ -208,7 +209,9 @@ class BrowserSingleton:
 
     async def new_page(self, url: str = ""):
         await self.ensure()
-        page = await self.browser.new_page()
+        # FIX(hang): browser.new_page() on a stale handle can block forever;
+        # cap it so the dead-browser retry in _run_in_tab actually fires.
+        page = await asyncio.wait_for(self.browser.new_page(), timeout=15)
         if url:
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
@@ -285,13 +288,20 @@ async def _run_in_tab(key: str, url: str, req_id: str,
                         continue
                     raise
                 finally:
+                    # FIX(hang): on a wedged browser these awaits never
+                    # return, so asyncio.wait_for() in service.py could not
+                    # finish cancelling the task and the client got NO
+                    # response at all (observed: to=90 ->140s client timeout
+                    # instead of a504). Every cleanup step is now hard-capped
+                    # so cancellation always completes and the error mapper
+                    # can answer.
                     if page is not None:
                         try:
-                            await page.unroute_all()
+                            await asyncio.wait_for(page.unroute_all(), timeout=5)
                         except Exception:
                             pass
                         try:
-                            await page.close()
+                            await asyncio.wait_for(page.close(), timeout=5)
                         except Exception:
                             pass
             raise RuntimeError("_run_in_tab: unreachable")
@@ -315,6 +325,19 @@ __WIDGET__
 </body>
 </html>"""
 
+
+# Firefox network-error pages (dead proxy / DNS fail) look like real
+# content (non-empty title + html) — they must never count as "cleared".
+_ERR_PAGE_RE = re.compile(
+    r"problem loading page|problemloadingpage|server not found|"
+    r"connection was reset|connection timed out|server is not responding|"
+    r"errorPageContent|errorFooter|network-error|tab-not-found|"
+    r"we.re having trouble finding|site can.t be reached|"
+    # CF hard-block pages (1020/1016) are NOT a cleared challenge either
+    r"attention required|you have been blocked|sorry, you have been blocked|"
+    r"cf-error-details|dns points to prohibited",
+    re.I,
+)
 
 _IS_CHALLENGE_JS = """
 (() => {
@@ -531,8 +554,14 @@ async def _solve_via_proxy(siteurl: str, req_id: str, timeout: int) -> Optional[
 
 
 async def solve_challenge_async(siteurl: str, req_id: str = "-",
-                                 timeout: int = 45) -> dict:
-    """Open page, wait for CF challenge to clear, return cookies + final html."""
+                                 timeout: int = 45,
+                                 proxy: Optional[str] = None) -> dict:
+    """Open page, wait for CF challenge to clear, return cookies + final html.
+
+    proxy (optional, new): per-request egress — a short-lived camoufox dials
+    through this URL instead of the shared warm browser, so callers can clear
+    challenges from a residential exit when this box's IP is hard-blocked.
+    """
     proxy_url, proxy_kind = _challenge_proxy()
     if proxy_url:
         try:
@@ -553,42 +582,116 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
         attempts = 0
         clicks = 0
         last_click = 0.0
+        reloaded = False
+        # FIX(challenge-never-clears): the old loop clicked at most3 times
+        # (0s/6s/12s — the first usually lands BEFORE the widget mounts, and
+        # the last N seconds had no click at all), never retried the
+        # navigation, and could accept a blank about:blank page as "cleared".
+        # New strategy: settle -> checkbox click (frame-precise, then coords)
+        # every ~4s up to8 tries -> one reload mid-way -> blank-page guard.
+        async def _eval(js, cap=7):
+            try:
+                return await asyncio.wait_for(page.evaluate(js), timeout=cap)
+            except Exception:
+                return None
 
         while loop.time() < deadline:
-            is_challenge = await page.evaluate(_IS_CHALLENGE_JS)
+            is_challenge = await _eval(_IS_CHALLENGE_JS)
+            if is_challenge is None:
+                # evaluate wedged (page/browser stuck) — give the outer
+                # dead-browser retry a shot instead of spinning to deadline.
+                raise RuntimeError("challenge probe evaluate hung")
             if not is_challenge:
-                cleared = True
-                break
+                # Blank-page guard: about:blank / empty title means the
+                # navigation never landed, NOT that CF cleared.
+                # FIX(false-clear): a dead proxy shows Firefox's own error
+                # page ("Problem loading page", title + html > 150) which
+                # must NOT count as a cleared challenge either.
+                try:
+                    _url = page.url
+                    _title = await asyncio.wait_for(page.title(), timeout=5)
+                    _html = await asyncio.wait_for(page.content(), timeout=7)
+                except Exception:
+                    _url, _title, _html = "", "", ""
+                _body = f"{_title}\n{_html or ''[:4000]}"
+                _err_page = _ERR_PAGE_RE.search(_body)
+                if (_url and not _url.startswith("about:")
+                        and (_title or "").strip()
+                        and len(_html or "") > 150
+                        and not _err_page):
+                    cleared = True
+                    break
+                if _err_page:
+                    _step(req_id, f"error page (not cleared): {_title!r} — proxy/nav issue")
+                    # give navigation one fresh chance on next loop turn
+                    attempts += 1
+                    await asyncio.sleep(0.5)
+                    continue
             attempts += 1
             if attempts == 1:
                 _step(req_id, "CF challenge detected, waiting for clear...")
 
             now = loop.time()
-            if clicks < 3 and (clicks == 0 or now - last_click > 6):
-                rect = await page.evaluate(_CF_WIDGET_RECT_JS)
-                if rect:
-                    cx = rect["x"] + 28 + random.uniform(-3, 3)
-                    cy = rect["y"] + rect["h"] / 2 + random.uniform(-3, 3)
-                    _step(req_id, f"interactive click #{clicks + 1} at ({cx:.0f},{cy:.0f})")
+            # let the widget mount before the first click (was: click at t=0)
+            if clicks < 8 and (clicks == 0 or now - last_click > 4.0):
+                if clicks == 0 and now - t0 < 1.2:
+                    pass  # still settling
+                else:
+                    clicked = False
+                    # 1) precise click: checkbox inside the CF iframe
                     try:
-                        await page.mouse.move(cx - 60, cy - 20)
-                        await asyncio.sleep(0.05)
-                        await page.mouse.move(cx, cy)
-                        await asyncio.sleep(0.03)
-                        await page.mouse.click(cx, cy)
-                    except Exception as e:
-                        _step(req_id, f"click error: {e}")
-                    last_click = now
-                    clicks += 1
+                        for fr in page.frames:
+                            if "challenges.cloudflare.com" in (fr.url or ""):
+                                cb = fr.locator("input[type=checkbox]").first
+                                await asyncio.wait_for(
+                                    cb.click(timeout=1200), timeout=4)
+                                clicked = True
+                                break
+                    except Exception:
+                        clicked = False
+                    # 2) fallback: coordinates on the widget rect
+                    if not clicked:
+                        rect = await _eval(_CF_WIDGET_RECT_JS)
+                        if rect:
+                            cx = rect["x"] + 28 + random.uniform(-3, 3)
+                            cy = rect["y"] + rect["h"] / 2 + random.uniform(-3, 3)
+                            try:
+                                await asyncio.wait_for(page.mouse.move(cx - 60, cy - 20), timeout=3)
+                                await asyncio.sleep(0.05)
+                                await asyncio.wait_for(page.mouse.move(cx, cy), timeout=3)
+                                await asyncio.sleep(0.03)
+                                await asyncio.wait_for(page.mouse.click(cx, cy), timeout=4)
+                                clicked = True
+                            except Exception as e:
+                                _step(req_id, f"click error: {e}")
+                    if clicked:
+                        clicks += 1
+                        last_click = now
+                        _step(req_id, f"interactive click #{clicks} "
+                                      f"({clicks}/8, {deadline - now:.0f}s left)")
+                    else:
+                        last_click = now  # nothing to click yet — back off
+            # one reload mid-way: non-interactive JS challenges often clear
+            # on a fresh load even when the first pass stalls.
+            if (not reloaded and clicks >= 3
+                    and now - t0 > max(8.0, timeout * 0.4)):
+                reloaded = True
+                _step(req_id, "reload retry — challenge still up")
+                try:
+                    await asyncio.wait_for(
+                        page.reload(wait_until="domcontentloaded", timeout=15_000),
+                        timeout=20)
+                except Exception as e:
+                    _step(req_id, f"reload error: {e}")
             await asyncio.sleep(0.3)
 
         if not cleared:
             raise TimeoutError(f"challenge did not clear within {timeout}s")
 
         final_url = page.url
-        title = await page.title()
-        user_agent = await page.evaluate("navigator.userAgent")
-        html_ = await page.content()
+        title = await asyncio.wait_for(page.title(), timeout=7)
+        user_agent = await _eval("navigator.userAgent") or ""
+        html_ = await asyncio.wait_for(page.content(), timeout=10)
         target_host = urlparse(final_url or siteurl).hostname or ""
         try:
             raw_cookies = await pool.browser.cookies(final_url or siteurl)
@@ -610,6 +713,59 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
             "cookies": cookies,
             "html": html_,
         }
+
+    if proxy:
+        # FIX(reputation): short-lived camoufox through the caller's proxy.
+        # The shared warm browser can only ever dial from THIS box's IP —
+        # when Cloudflare hard-challenges that IP no amount of clicking
+        # clears the page (observed: "challenge did not clear within Ns"
+        # forever). A fresh browser with an ephemeral profile (never the
+        # shared /tmp/ts_profile — that lock belongs to the warm instance)
+        # solves from the supplied exit instead. Falls back to the shared
+        # browser if the temp launch fails, so a bad proxy degrades instead
+        # of erroring.
+        _step(req_id, f"per-request proxy egress -> {proxy}")
+        cam = None
+        page = None
+        try:
+            cam = AsyncCamoufox(
+                headless=_headless_mode(),
+                humanize=True,
+                os=["windows", "macos", "linux"],
+                locale="en-US",
+                exclude_addons=[DefaultAddons.UBO],
+                proxy={"server": proxy},
+                geoip=True,
+            )
+            browser = await asyncio.wait_for(cam.__aenter__(), timeout=30)
+            page = await asyncio.wait_for(browser.new_page(), timeout=15)
+            try:
+                await page.goto(siteurl, wait_until="domcontentloaded",
+                                timeout=30_000)
+            except Exception as e:
+                log.warning("[%s] proxy initial goto failed: %s", req_id, e)
+
+            class _Shim:
+                """duck-type of BrowserSingleton for run()'s cookie fetch"""
+                pass
+            shim = _Shim()
+            shim.browser = browser
+            return await run(page, shim)
+        except Exception as e:
+            _step(req_id, f"proxy egress failed ({e}) — falling back to "
+                          f"this box's IP")
+        finally:
+            if page is not None:
+                try:
+                    await asyncio.wait_for(page.close(), timeout=5)
+                except Exception:
+                    pass
+            if cam is not None:
+                try:
+                    await asyncio.wait_for(
+                        cam.__aexit__(None, None, None), timeout=10)
+                except Exception:
+                    pass
 
     return await _run_in_tab(siteurl, siteurl, req_id, run)
 
