@@ -1,27 +1,23 @@
-Runtime v2 verification summary
+Build-layout correction verification
 Release: solver-runtime-v2
-Build ID: 7ff4ae542bfa5af6
+Build ID: 05149ac1fc3b18b1
+
+Exact reported failure: verifier expected /app/Dockerfile, which old COPY layout omitted.
+Fix: add Dockerfile to final COPY instruction; regenerate BUILD_INFO.json.
+Original missing-file error reproduced: PASS.
+Corrected COPY-tree source verification: PASS.
+Tampered source / missing manifest still rejected: PASS.
 
 17 preflight tests: passed.
-18 runtime lifecycle/HTTP tests: passed.
-Actual headed startup and local-HTML operation: passed.
-Actual auth gate/HTTP health: passed.
-Injected local callback + page-close hang -> real browser retirement: passed.
-Subsequent independent local operation -> fresh generation (1 -> 2): passed.
-Health state recovery: 200 -> 503 -> 200.
-No callback replay in failure test.
-No external navigation or solve endpoint requests.
+18 lifecycle/HTTP tests: passed.
+5 image-layout regression tests: passed.
+Total offline tests: 40 passed.
+Actual entrypoint + official dummy-key /solve + live Siteverify fixtures: 9/9 passed.
+Visible success: 2.39 s. Invisible success: 2.10 s.
+Expected fail-key timeout: 5.43 s. Success after timeout: 2.27 s.
+Final health: 200, restart_required=false.
 
+Production solver/token/challenge strategy code unchanged by this packaging fix.
+Earlier headed recovery evidence is retained as historical evidence for the unchanged app code.
 Full Docker build: not run (Docker unavailable).
-Hosted deployment/load/challenge-solving/final destination: not verified.
-Previous packaging evidence: INSTALL_FIX.md (historical scope, unchanged).
-Runtime evidence and limitations: RUNTIME_FIX.md.
-
-Follow-up actual entrypoint + /solve + public Siteverify test fixtures: 9/9 passed.
-Final visible dummy key success: 2.23 s.
-Final invisible dummy key success: 2.77 s.
-Expected fail-key timeout: 5.38 s.
-Final success after timeout: 2.13 s.
-Health remained 200; restart_required=false.
-No unexpected failure and no further application-code change.
-These are official dummy-key tests, NOT production challenge solves.
+Hosted deployment/load/production challenge solving: not verified.

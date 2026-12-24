@@ -14,7 +14,7 @@
     {
       "name": "visible_test_key_success",
       "status": 200,
-      "elapsed_seconds": 2.23,
+      "elapsed_seconds": 2.39,
       "ok": true,
       "token_length": 21,
       "dummy_token_marker": true,
@@ -24,7 +24,7 @@
     {
       "name": "invisible_test_key_success",
       "status": 200,
-      "elapsed_seconds": 2.77,
+      "elapsed_seconds": 2.1,
       "ok": true,
       "token_length": 21,
       "dummy_token_marker": true,
@@ -34,7 +34,7 @@
     {
       "name": "always_fail_key_expected_timeout",
       "status": 504,
-      "elapsed_seconds": 5.38,
+      "elapsed_seconds": 5.43,
       "ok": true,
       "token_length": 0,
       "dummy_token_marker": false,
@@ -44,7 +44,7 @@
     {
       "name": "success_after_expected_failure",
       "status": 200,
-      "elapsed_seconds": 2.13,
+      "elapsed_seconds": 2.27,
       "ok": true,
       "token_length": 21,
       "dummy_token_marker": true,
@@ -76,7 +76,7 @@
   ],
   "build": {
     "release": "solver-runtime-v2",
-    "build_id": "7ff4ae542bfa5af6"
+    "build_id": "05149ac1fc3b18b1"
   },
   "all_passed": true
 }

@@ -1,60 +1,25 @@
-# Live HTTP integration test — official dummy keys only
+# Actual service integration recheck after the build-layout fix
 
-## Exactly what ran
+Release: `solver-runtime-v2`; build: `05149ac1fc3b18b1`.
 
-The actual packaged `entrypoint.sh` launched Xvfb, source-manifest verification, browser preflight, and `python3 -m app` with the pinned dependencies. A real headed browser served the application's `/solve` route. This was **not a mocked solver callback**.
+The actual entrypoint started Xvfb, verified source/browser manifests, and launched the HTTP service with a real headed browser, a temporary database/profile, and a fresh in-memory API key. The real `/solve` endpoint was exercised with **official public dummy keys only**. The dummy token was validated by Cloudflare's real Siteverify endpoint with its public pass/fail testing secrets. No protected production site or production secret was used.
 
-A temporary SQLite database/profile and a randomly generated in-memory test API key were used. No production database or credentials were accessed. The service and its child processes were stopped after the test.
-
-- Release: `solver-runtime-v2`
-- Build: `7ff4ae542bfa5af6`
-- Overall: **9/9 checks passed** in the final run.
-
-## Results
-
-| Check | HTTP status | Seconds / validation result | Outcome |
+| Check | HTTP | Seconds / validation | Result |
 |---|---:|---|---|
 | `entrypoint_startup_health` | 200 | — | PASS |
 | `auth_missing_key` | 401 | — | PASS |
-| `visible_test_key_success` | 200 | 2.23 | PASS |
-| `invisible_test_key_success` | 200 | 2.77 | PASS |
-| `always_fail_key_expected_timeout` | 504 | 5.38 | PASS |
-| `success_after_expected_failure` | 200 | 2.13 | PASS |
+| `visible_test_key_success` | 200 | 2.39 | PASS |
+| `invisible_test_key_success` | 200 | 2.1 | PASS |
+| `always_fail_key_expected_timeout` | 504 | 5.43 | PASS |
+| `success_after_expected_failure` | 200 | 2.27 | PASS |
 | `siteverify_public_pass_secret` | 200 | success=true | PASS |
 | `siteverify_public_fail_secret` | 200 | success=false | PASS |
 | `health_after_all_requests` | 200 | — | PASS |
 
-### Important interpretation
+All 9 checks passed. The deliberately failing key's 504 is expected, not a newly discovered bug. The subsequent successful request and final health show the service remained usable in this test. The service and display were stopped afterward.
 
-The visible and invisible success keys generate the official fixed dummy token, not a token for a protected production site. The “always fail” key deliberately does not produce a successful token, so the application's 504 timeout is expected here. The service accepted the next successful test-key request and remained healthy afterward.
+40 offline tests also passed: 17 preflight, 18 lifecycle/HTTP, and 5 image-layout regression tests. The latter reconstruct the Dockerfile COPY layout and run the actual source verifier, including reproducing the missing-Dockerfile failure. This is not a full Docker build.
 
-The resulting dummy token was sent to Cloudflare's real Siteverify endpoint using its public testing secrets. The public success secret returned `success: true`; the public failure secret returned `success: false` with `invalid-input-response`, as expected. No production Turnstile secret was used or bundled.
+Full Docker image build/hosted deployment remain unverified because Docker is unavailable in this sandbox. Production CAPTCHA/challenge correctness, `/solve-challenge` and final destinations are unverified. This test must not be presented as a successful production challenge bypass.
 
-The test is deliberately limited to official integration fixtures. It does **not** demonstrate a successful production CAPTCHA/challenge solve, third-party shortener resolution, or IP-block evasion. In particular, `/solve-challenge` and any real protected destination remain untested.
-
-No unexpected failure occurred in this run; therefore no new solver-code fix was invented. The runtime-v2 application/build ID is unchanged. This updated archive adds the repeatable test harness, live test results and documentation to the already fixed source.
-
-## Evidence and reproduction
-
-- `checks/live_test_keys.py`: complete actual-entrypoint/HTTP test harness.
-- `checks/live-test-key-results.json`: final machine-readable results; no private API key or production token.
-- `checks/live-http-service.log`: service logs. The expected fail-key timeout intentionally appears as an error/traceback; that does not mean this negative test failed.
-- Existing 35 offline tests and headed recovery/fault-injection evidence are also retained.
-
-With project/system dependencies and the matching browser already installed, set `XDG_CACHE_HOME`, `BROWSER_MANIFEST` and `TMPDIR` consistently with that installation, then run:
-
-```sh
-python3 checks/live_test_keys.py
-```
-
-The harness uses public Cloudflare dummy keys and real network calls to its widget and Siteverify endpoints. It must not be relabelled as a production challenge test.
-
-Official reference: https://developers.cloudflare.com/turnstile/troubleshooting/testing/
-
-## Still not verified
-
-- Full Docker image build (Docker unavailable in this sandbox).
-- Hosted/Railway deployment and production load.
-- Production challenge correctness or final destinations.
-
-The build's Linux x86_64 browser pin and API-key configuration requirements remain as described in `DEPLOY.md`.
+Evidence: `checks/live-test-key-results.json`, `checks/live-http-service.log`, `checks/live_test_keys.py`, and the three unittest result files. Official dummy-key documentation: https://developers.cloudflare.com/turnstile/troubleshooting/testing/

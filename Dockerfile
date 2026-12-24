@@ -64,7 +64,7 @@ RUN mkdir -p "$XDG_CACHE_HOME" "$TMPDIR" \
 
 COPY app ./app
 COPY web ./web
-COPY entrypoint.sh release_info.py BUILD_INFO.json ./
+COPY Dockerfile entrypoint.sh release_info.py BUILD_INFO.json ./
 RUN python release_info.py --verify && chmod +x entrypoint.sh
 
 EXPOSE 9988

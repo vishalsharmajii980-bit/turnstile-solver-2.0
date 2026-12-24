@@ -19,7 +19,7 @@ The supplied traceback reports a warm `_run_in_tab(...)` call at `app/solver.py:
 This archive includes a deterministic source manifest (`BUILD_INFO.json`). The Docker build and entrypoint verify it, and startup logs print:
 
 ```text
-[release] solver-runtime-v2 build=7ff4ae542bfa5af6 source verified
+[release] solver-runtime-v2 build=05149ac1fc3b18b1 source verified
 ```
 
 `/health` also returns a `build` object with this release and build ID. A source manifest identifies consistency only; it does not authenticate a release or prove its security. A fully old image will not run the new verifier, so absence of the new banner/ID matters.
