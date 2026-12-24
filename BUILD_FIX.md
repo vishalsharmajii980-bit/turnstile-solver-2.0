@@ -31,7 +31,7 @@ COPY Dockerfile entrypoint.sh release_info.py BUILD_INFO.json ./
 Current expected identity:
 
 ```text
-[release] solver-runtime-v2 build=05149ac1fc3b18b1 source verified
+[release] solver-runtime-v2 build=be2e76a8d333439d source verified
 ```
 
 ## Regression coverage
@@ -48,7 +48,7 @@ It checks:
 
 All five tests pass. The checker handles the project's current simple COPY syntax, not every feature of Docker/BuildKit. It does not execute apt, pip, downloads, or image export, and is not a full image-build test.
 
-The 17 preflight and 18 runtime tests were also rerun: **40 offline tests passed in total**. The actual local entrypoint/service was rerun with official dummy-key fixtures and real Siteverify test validation: **9/9 integration checks passed** on build `05149ac1fc3b18b1`. See `LIVE_TEST_REPORT.md`.
+The 17 preflight and 18 runtime tests were also rerun: **40 offline tests passed in total**. The actual local entrypoint/service was rerun with official dummy-key fixtures and real Siteverify test validation: **9/9 integration checks passed** on build `be2e76a8d333439d`. See `LIVE_TEST_REPORT.md`.
 
 Docker is unavailable here, so full image build, hosted deployment and production solving are still unverified. The supplied build log already establishes that the earlier browser-fetch/preflight steps completed on the user's builder; this correction addresses the subsequent explicit missing-file failure.
 

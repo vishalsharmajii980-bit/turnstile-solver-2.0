@@ -1,13 +1,17 @@
+> **Latest update: diagnostic correction, not a verified protected-site fix.**
+> Read [PROBE_DIAGNOSTICS.md](PROBE_DIAGNOSTICS.md) first.
+> Original probe exceptions are no longer replaced with a generic “hung” message.
+
 > **Build packaging correction:** Read [BUILD_FIX.md](BUILD_FIX.md).
 > The image now copies every source checked by its manifest, including Dockerfile.
-> Current build ID: `05149ac1fc3b18b1`.
+> Current build ID: `be2e76a8d333439d`.
 
 > **Actual HTTP follow-up test:** [LIVE_TEST_REPORT.md](LIVE_TEST_REPORT.md).
 > `/solve` passed official dummy-key integration and real Siteverify checks.
 > This is not proof of a production challenge solve; build ID remains unchanged.
 
 > **Runtime lifecycle v2:** Read [RUNTIME_FIX.md](RUNTIME_FIX.md) and [DEPLOY.md](DEPLOY.md).
-> Confirm startup release `solver-runtime-v2`, build `05149ac1fc3b18b1`.
+> Confirm startup release `solver-runtime-v2`, build `be2e76a8d333439d`.
 > Existing endpoint descriptions below do not constitute a solving guarantee.
 
 > **Updated deployment package:** Start with [DEPLOY.md](DEPLOY.md).

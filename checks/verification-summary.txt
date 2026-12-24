@@ -1,23 +1,11 @@
-Build-layout correction verification
-Release: solver-runtime-v2
-Build ID: 05149ac1fc3b18b1
-
-Exact reported failure: verifier expected /app/Dockerfile, which old COPY layout omitted.
-Fix: add Dockerfile to final COPY instruction; regenerate BUILD_INFO.json.
-Original missing-file error reproduced: PASS.
-Corrected COPY-tree source verification: PASS.
-Tampered source / missing manifest still rejected: PASS.
-
-17 preflight tests: passed.
-18 lifecycle/HTTP tests: passed.
-5 image-layout regression tests: passed.
-Total offline tests: 40 passed.
-Actual entrypoint + official dummy-key /solve + live Siteverify fixtures: 9/9 passed.
-Visible success: 2.39 s. Invisible success: 2.10 s.
-Expected fail-key timeout: 5.43 s. Success after timeout: 2.27 s.
+Latest scope: page-probe error masking correction only.
+Build: be2e76a8d333439d
+46 offline tests passed: 17 preflight + 18 lifecycle/HTTP + 5 image layout + 6 exact-wrapper diagnostics.
+Actual entrypoint /solve with official dummy keys and public Siteverify fixtures: 9/9 passed.
+Visible dummy success: 2.60 s; invisible dummy success: 2.17 s.
+Expected fail-key timeout: 5.51 s; subsequent success: 2.22 s.
 Final health: 200, restart_required=false.
 
-Production solver/token/challenge strategy code unchanged by this packaging fix.
-Earlier headed recovery evidence is retained as historical evidence for the unchanged app code.
-Full Docker build: not run (Docker unavailable).
-Hosted deployment/load/production challenge solving: not verified.
+A remote protected page may still fail. Underlying errors are now preserved instead of replaced with 'probe evaluate hung'.
+Protected-site challenge / final destination: NOT VERIFIED FIXED.
+Full Docker build / hosted deployment: not run.

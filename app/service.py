@@ -92,6 +92,8 @@ def _classify_error(exc: BaseException) -> tuple[str, str, int]:
         return "browser_unavailable", "browser unavailable; inspect health before retrying", 503
     msg = str(exc).strip()
     low = msg.lower()
+    if "execution context was destroyed" in low or "cannot find context with specified id" in low:
+        return "navigation_interrupted", "page context changed during navigation", 503
     if "probe evaluate hung" in low:
         return "browser_unavailable", "browser page probe unresponsive", 503
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in low \

@@ -1,0 +1,11 @@
+test_cancellation_propagates (__main__.ProbeErrorTests.test_cancellation_propagates) ... ok
+test_generic_hung_replacement_removed_from_production_path (__main__.ProbeErrorTests.test_generic_hung_replacement_removed_from_production_path) ... ok
+test_javascript_error_preserved (__main__.ProbeErrorTests.test_javascript_error_preserved) ... ok
+test_navigation_error_not_hidden_or_labelled_as_hang (__main__.ProbeErrorTests.test_navigation_error_not_hidden_or_labelled_as_hang) ... ok
+test_real_deadline_keeps_probe_stage (__main__.ProbeErrorTests.test_real_deadline_keeps_probe_stage) ... ok
+test_valid_results_unchanged (__main__.ProbeErrorTests.test_valid_results_unchanged) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.135s
+
+OK

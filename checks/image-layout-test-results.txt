@@ -5,6 +5,6 @@ test_modified_runtime_source_still_fails (__main__.ImageLayoutTests.test_modifie
 test_original_missing_dockerfile_failure_is_reproduced (__main__.ImageLayoutTests.test_original_missing_dockerfile_failure_is_reproduced) ... ok
 
 ----------------------------------------------------------------------
-Ran 5 tests in 0.180s
+Ran 5 tests in 0.173s
 
 OK

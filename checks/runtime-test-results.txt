@@ -20,22 +20,22 @@ ok
 test_parent_cancel_propagates (__main__.LifecycleTests.test_parent_cancel_propagates) ... ok
 test_probe_failure_and_stuck_close_retire_without_replay (__main__.LifecycleTests.test_probe_failure_and_stuck_close_retire_without_replay) ... page cleanup failed: BrowserOperationTimeout
 ok
-test_real_http_deadline_on_generic_callback (__main__.LifecycleTests.test_real_http_deadline_on_generic_callback) ... /unit-operation failed rid=2b39e8f3 code=timeout
+test_real_http_deadline_on_generic_callback (__main__.LifecycleTests.test_real_http_deadline_on_generic_callback) ... /unit-operation failed rid=5054c689 code=timeout
 Traceback (most recent call last):
-  File "/home/user/solver-build-fixed/app/service.py", line 520, in handle_solve
+  File "/home/user/solver-probe-diagnostics/app/service.py", line 522, in handle_solve
     result = await bounded(run(rid, timeout), timeout + 15, "request_deadline")
              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/home/user/solver-build-fixed/checks/test_runtime_lifecycle.py", line 20, in short_bound
+  File "/home/user/solver-probe-diagnostics/checks/test_runtime_lifecycle.py", line 20, in short_bound
     return await life.bounded(awaitable, min(seconds, 0.03), stage)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/home/user/solver-build-fixed/app/lifecycle.py", line 59, in bounded
+  File "/home/user/solver-probe-diagnostics/app/lifecycle.py", line 59, in bounded
     raise BrowserOperationTimeout(stage)
 app.lifecycle.BrowserOperationTimeout: Browser operation deadline exceeded: request_deadline
-✗ 2b39e8f3 /unit-operation 504   0.03s  127.0.0.1  https://example.com/  → error: solve timeout
+✗ 5054c689 /unit-operation 504   0.03s  127.0.0.1  https://example.com/  → error: solve timeout
 ok
 test_successful_shutdown_can_be_followed_by_fresh_launch (__main__.LifecycleTests.test_successful_shutdown_can_be_followed_by_fresh_launch) ... ok
 
 ----------------------------------------------------------------------
-Ran 18 tests in 0.251s
+Ran 18 tests in 0.255s
 
 OK

@@ -620,17 +620,14 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
         # New strategy: settle -> checkbox click (frame-precise, then coords)
         # every ~4s up to8 tries -> one reload mid-way -> blank-page guard.
         async def _eval(js, cap=7):
-            try:
-                return await bounded(page.evaluate(js), cap, "page_probe")
-            except Exception:
-                return None
+            # Preserve the real exception. A navigation/context failure is not
+            # evidence of a hung browser, and must not be replaced with None.
+            return await bounded(page.evaluate(js), cap, "page_probe")
 
         while loop.time() < deadline:
             is_challenge = await _eval(_IS_CHALLENGE_JS)
-            if is_challenge is None:
-                # evaluate wedged (page/browser stuck) — give the outer
-                # dead-browser retry a shot instead of spinning to deadline.
-                raise RuntimeError("challenge probe evaluate hung")
+            if not isinstance(is_challenge, bool):
+                raise RuntimeError("page probe returned a non-boolean result")
             if not is_challenge:
                 # Blank-page guard: about:blank / empty title means the
                 # navigation never landed, NOT that CF cleared.
