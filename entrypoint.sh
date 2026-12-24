@@ -3,6 +3,11 @@
 # Real CF widgets fingerprint --headless and refuse to mount; Xvfb keeps UA clean.
 set -e
 
+# Packaging validation only: fail before starting display/app retry loops.
+# No runtime downloads or package upgrades are performed here.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+python3 "${SCRIPT_DIR}/browser_preflight.py"
+
 DISP_NUM="${XVFB_DISPLAY:-99}"
 export DISPLAY=":${DISP_NUM}"
 

@@ -1,0 +1,24 @@
+Packaging verification summary
+
+Reproduction 1: empty cache -> CamoufoxNotInstalled; preflight exit 78.
+Reproduction 2: plain fetch on ~1 GB /tmp -> No space left on device; fetch exit 0; preflight exit 78.
+Reproduction 3: default disk-backed fetch -> beta.48 installed with camoucat-bin, not camoufox-bin; preflight exit 78.
+Final clean-cache install: explicit fetch + activate official/stable/159.0-beta.43-9315ff33.
+Build preflight exit: 0.
+Runtime manifest check exit: 0.
+Actual browser version command: Camoufox Camoufox 159.0-beta.43.
+Actual Playwright local-HTML smoke test: PASS.
+Offline preflight unit tests: 17 passed.
+Shell syntax/Python compilation: PASS.
+Patch applies to baseline and produces exact three intended files: PASS.
+Full Docker build: NOT RUN (Docker unavailable).
+Full headed service/deployment test: NOT RUN.
+CAPTCHA/shortener solve: NOT RUN.
+App solving code: not changed or included in this patch.
+
+Installed Python package versions used in browser checks:
+{
+  "camoufox": "0.5.6",
+  "playwright": "1.54.0",
+  "fpgen": "1.2.1"
+}

@@ -5,7 +5,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONWARNINGS=ignore \
     MAX_WORKERS=8 \
     PORT=9988 \
-    HEADLESS=false
+    HEADLESS=false \
+    XDG_CACHE_HOME=/opt/browser-cache \
+    TMPDIR=/opt/browser-tmp \
+    BROWSER_MANIFEST=/opt/browser-cache/browser-manifest.json
 
 # System deps for headed Camoufox/Firefox under Xvfb. Real CF widgets
 # refuse to render on --headless=new builds (HeadlessChrome UA, missing
@@ -45,9 +48,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# Pin the asset as well as the Python wrapper; latest releases may rename binaries.
+# This content-qualified asset is Linux x86_64; override for another architecture.
+ARG CAMOUFOX_BROWSER=official/stable/159.0-beta.43-9315ff33
+
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    && python -m camoufox fetch
+COPY browser_preflight.py ./
+# Fetch and runtime must resolve the same browser installation. Verify fetch
+# output explicitly: a successful command alone does not prove the binary exists.
+RUN mkdir -p "$XDG_CACHE_HOME" "$TMPDIR" \
+    && pip install --no-cache-dir -r requirements.txt \
+    && python -m camoufox fetch "$CAMOUFOX_BROWSER" \
+    && python -m camoufox set "$CAMOUFOX_BROWSER" \
+    && python browser_preflight.py --expected-build "$CAMOUFOX_BROWSER" --write-manifest "$BROWSER_MANIFEST"
 
 COPY app ./app
 COPY web ./web
