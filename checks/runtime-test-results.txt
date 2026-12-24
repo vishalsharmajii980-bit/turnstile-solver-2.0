@@ -1,0 +1,41 @@
+test_bounded_returns (__main__.LifecycleTests.test_bounded_returns) ... ok
+test_cancelled_callback_releases_worker_and_key (__main__.LifecycleTests.test_cancelled_callback_releases_worker_and_key) ... ok
+test_cancelled_key_waiter_releases_refcounts (__main__.LifecycleTests.test_cancelled_key_waiter_releases_refcounts) ... ok
+test_cleanup_failure_preserves_noninfra_original_error (__main__.LifecycleTests.test_cleanup_failure_preserves_noninfra_original_error) ... page cleanup failed: BrowserOperationTimeout
+[unit] pool retirement failed: BrowserOperationTimeout
+browser quarantine: shutdown incomplete; process restart required
+ok
+test_concurrent_retirement_closes_only_once (__main__.LifecycleTests.test_concurrent_retirement_closes_only_once) ... ok
+test_deadline_does_not_wait_for_cancel_ack (__main__.LifecycleTests.test_deadline_does_not_wait_for_cancel_ack) ... ok
+test_error_classification (__main__.LifecycleTests.test_error_classification) ... ok
+test_failed_shutdown_quarantines (__main__.LifecycleTests.test_failed_shutdown_quarantines) ... browser quarantine: shutdown incomplete; process restart required
+ok
+test_health_checks_state_without_browser_io (__main__.LifecycleTests.test_health_checks_state_without_browser_io) ... ok
+test_new_page_hang_retires_browser (__main__.LifecycleTests.test_new_page_hang_retires_browser) ... ok
+test_normal_callback_closes_page (__main__.LifecycleTests.test_normal_callback_closes_page) ... ok
+test_old_generation_cannot_close_new_browser (__main__.LifecycleTests.test_old_generation_cannot_close_new_browser) ... ok
+test_original_exception_preserved (__main__.LifecycleTests.test_original_exception_preserved) ... ok
+test_page_close_is_bounded (__main__.LifecycleTests.test_page_close_is_bounded) ... page cleanup failed: BrowserOperationTimeout
+ok
+test_parent_cancel_propagates (__main__.LifecycleTests.test_parent_cancel_propagates) ... ok
+test_probe_failure_and_stuck_close_retire_without_replay (__main__.LifecycleTests.test_probe_failure_and_stuck_close_retire_without_replay) ... page cleanup failed: BrowserOperationTimeout
+ok
+test_real_http_deadline_on_generic_callback (__main__.LifecycleTests.test_real_http_deadline_on_generic_callback) ... /unit-operation failed rid=421553f5 code=timeout
+Traceback (most recent call last):
+  File "/home/user/solver-runtime-fixed/app/service.py", line 520, in handle_solve
+    result = await bounded(run(rid, timeout), timeout + 15, "request_deadline")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/user/solver-runtime-fixed/checks/test_runtime_lifecycle.py", line 20, in short_bound
+    return await life.bounded(awaitable, min(seconds, 0.03), stage)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/user/solver-runtime-fixed/app/lifecycle.py", line 59, in bounded
+    raise BrowserOperationTimeout(stage)
+app.lifecycle.BrowserOperationTimeout: Browser operation deadline exceeded: request_deadline
+✗ 421553f5 /unit-operation 504   0.03s  127.0.0.1  https://example.com/  → error: solve timeout
+ok
+test_successful_shutdown_can_be_followed_by_fresh_launch (__main__.LifecycleTests.test_successful_shutdown_can_be_followed_by_fresh_launch) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 0.271s
+
+OK

@@ -1,0 +1,82 @@
+{
+  "scope": "Real local HTTP service + official dummy/test keys only; not a production challenge solve.",
+  "checks": [
+    {
+      "name": "entrypoint_startup_health",
+      "status": 200,
+      "ok": true
+    },
+    {
+      "name": "auth_missing_key",
+      "status": 401,
+      "ok": true
+    },
+    {
+      "name": "visible_test_key_success",
+      "status": 200,
+      "elapsed_seconds": 2.23,
+      "ok": true,
+      "token_length": 21,
+      "dummy_token_marker": true,
+      "error_code": null,
+      "error_stage": null
+    },
+    {
+      "name": "invisible_test_key_success",
+      "status": 200,
+      "elapsed_seconds": 2.77,
+      "ok": true,
+      "token_length": 21,
+      "dummy_token_marker": true,
+      "error_code": null,
+      "error_stage": null
+    },
+    {
+      "name": "always_fail_key_expected_timeout",
+      "status": 504,
+      "elapsed_seconds": 5.38,
+      "ok": true,
+      "token_length": 0,
+      "dummy_token_marker": false,
+      "error_code": "timeout",
+      "error_stage": null
+    },
+    {
+      "name": "success_after_expected_failure",
+      "status": 200,
+      "elapsed_seconds": 2.13,
+      "ok": true,
+      "token_length": 21,
+      "dummy_token_marker": true,
+      "error_code": null,
+      "error_stage": null
+    },
+    {
+      "name": "siteverify_public_pass_secret",
+      "status": 200,
+      "success": true,
+      "error_codes": [],
+      "ok": true
+    },
+    {
+      "name": "siteverify_public_fail_secret",
+      "status": 200,
+      "success": false,
+      "error_codes": [
+        "invalid-input-response"
+      ],
+      "ok": true
+    },
+    {
+      "name": "health_after_all_requests",
+      "status": 200,
+      "ok": true,
+      "restart_required": false
+    }
+  ],
+  "build": {
+    "release": "solver-runtime-v2",
+    "build_id": "7ff4ae542bfa5af6"
+  },
+  "all_passed": true
+}

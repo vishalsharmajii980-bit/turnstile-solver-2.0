@@ -82,3 +82,7 @@ No full Docker image build (Docker is unavailable here), hosted deployment, prod
 Use this full archive, not the previous archive or the old running container. Follow `DEPLOY.md`, rebuild the image, and confirm the new release banner and `/health` build ID. Set a strong API key; the warning in the supplied log remains real unless you configure one.
 
 After intentional changes to app code/build scripts, regenerate `BUILD_INFO.json` with `python3 release_info.py --write` **before building**, then review/commit the updated sources and manifest together. Never regenerate the manifest automatically at runtime to hide a mismatch.
+
+## Follow-up: official dummy-key live HTTP integration
+
+A later test launched the actual entrypoint and full HTTP service, not just the health/stats test app. Its `/solve` route passed visible and invisible public test-key requests, an expected fail-key timeout, and a successful post-timeout request. Public testing secrets produced the expected pass/fail responses from Cloudflare's real Siteverify API. Final result: 9/9 checks passed. See `LIVE_TEST_REPORT.md` for scope; no protected production challenge or `/solve-challenge` request was tested. Application code/build ID remained unchanged.

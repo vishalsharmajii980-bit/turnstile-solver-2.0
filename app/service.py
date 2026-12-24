@@ -19,10 +19,19 @@ from urllib.parse import urlparse
 from aiohttp import web
 
 from . import db
+from .lifecycle import bounded, BrowserOperationTimeout, BrowserUnavailable
 from .solver import (get_pool, solve_async, solve_challenge_async,
                      solve_recaptcha_v3_async, solve_aws_token_async,
                      _challenge_proxy)
 
+
+# Source identity is read once; entrypoint verifies the manifest before import.
+try:
+    with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "BUILD_INFO.json")) as _build_file:
+        _build_doc = json.load(_build_file)
+    _BUILD_IDENTITY = {key: _build_doc.get(key) for key in ("release", "build_id")}
+except (OSError, ValueError, AttributeError):
+    _BUILD_IDENTITY = {"release": "unverified", "build_id": None}
 
 PORT = int(os.environ.get("PORT", 9988))
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", 8))
@@ -79,8 +88,12 @@ def _classify_error(exc: BaseException) -> tuple[str, str, int]:
     Hides Playwright/Camoufox internal stack traces from clients while
     keeping enough signal that callers can branch on the result.
     """
+    if isinstance(exc, BrowserUnavailable):
+        return "browser_unavailable", "browser unavailable; inspect health before retrying", 503
     msg = str(exc).strip()
     low = msg.lower()
+    if "probe evaluate hung" in low:
+        return "browser_unavailable", "browser page probe unresponsive", 503
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in low \
             or "did not respond within" in low:
         # Don't leak Playwright stack text (e.g. "Page.evaluate: ...") — the
@@ -504,7 +517,7 @@ async def handle_solve(request: web.Request) -> web.Response:
         # Hard wall-clock cap on the whole solve, including queueing behind
         # the per-key lock / semaphore and the initial navigation. Without it
         # the client gives up while the server keeps a worker slot busy.
-        result = await asyncio.wait_for(run(rid, timeout), timeout + 15)
+        result = await bounded(run(rid, timeout), timeout + 15, "request_deadline")
         elapsed = time.time() - t0
         _stats[counter] += 1
         body = result if isinstance(result, dict) else {"token": result}
@@ -524,8 +537,15 @@ async def handle_solve(request: web.Request) -> web.Response:
         code, public_msg, status = _classify_error(exc)
         # Full detail to the server log; sanitised body to the client.
         log.exception("%s failed rid=%s code=%s", _short_ep(path), rid, code)
-        return fail(status, {"error": public_msg, "error_code": code,
-                             "elapsed": round(elapsed, 2)})
+        body = {"error": public_msg, "error_code": code, "elapsed": round(elapsed, 2)}
+        if isinstance(exc, (BrowserOperationTimeout, BrowserUnavailable)):
+            body["error_stage"] = exc.stage
+        if isinstance(exc, BrowserUnavailable):
+            from . import solver as _solver_state
+            body["restart_required"] = bool(
+                exc.restart_required or (_solver_state._pool and _solver_state._pool.recovery_required)
+            )
+        return fail(status, body)
     finally:
         _stats["in_flight"] -= 1
 
@@ -571,15 +591,22 @@ async def _refresh_warp_state() -> None:
 
 
 async def handle_health(request: web.Request) -> web.Response:
-    # Never launches or touches the browser: the healthcheck must stay cheap
-    # and independent of solver state (that caused restart loops previously).
+    # Read in-memory readiness only; never launch/probe a browser in health.
+    # A responsive HTTP loop is not proof that a quarantined browser is usable.
     proxy_url, proxy_kind = _challenge_proxy()
-    body = {"status": "ok", "warp": _warp_state, **_stats}
+    body = {"status": "ok", "warp": _warp_state, "build": _BUILD_IDENTITY, **_stats}
     if proxy_url:
         body.update(mode=proxy_kind, proxy_url=proxy_url)
     else:
         body.update(mode="camoufox", max_concurrent=MAX_WORKERS)
-    return web.json_response(body)
+    from . import solver as _solver
+    pool = _solver._pool
+    browser_ok = pool is not None and pool._is_alive() and not pool.recovery_required
+    body["browser_ready"] = browser_ok
+    body["restart_required"] = bool(pool and pool.recovery_required)
+    if not browser_ok:
+        body["status"] = "degraded"
+    return web.json_response(body, status=200 if browser_ok else 503)
 
 
 async def handle_stats(request: web.Request) -> web.Response:

@@ -1,0 +1,3 @@
+Unmodified copied source: exit 0.
+Deliberately altered copied app source: exit 78.
+Production workspace source unchanged.

@@ -38,6 +38,8 @@ import aiohttp
 from camoufox import DefaultAddons
 from camoufox.async_api import AsyncCamoufox
 
+from .lifecycle import bounded, close_page, BrowserOperationTimeout, BrowserUnavailable
+
 
 log = logging.getLogger("solver")
 
@@ -91,6 +93,7 @@ class BrowserSingleton:
         self.max_concurrent = max_concurrent
         self._start_lock = asyncio.Lock()
         self.stopped = False
+        self.recovery_required = False
         # Bumped on every launch. A solve that saw the browser die passes the
         # generation it was using to shutdown(); if another solve already
         # relaunched, the request is ignored instead of killing the new browser.
@@ -119,15 +122,11 @@ class BrowserSingleton:
         async with self._start_lock:
             if self._is_alive():
                 return
+            if self.recovery_required:
+                raise BrowserUnavailable("browser_quarantined", restart_required=True)
             if self.browser is not None or self._camoufox is not None:
-                log.warning("browser handle stale, relaunching camoufox")
-                try:
-                    if self._camoufox is not None:
-                        await self._camoufox.__aexit__(None, None, None)
-                except Exception:
-                    pass
-                self._camoufox = None
-                self.browser = None
+                log.warning("browser handle stale; closing before relaunch")
+                await self._close_locked()
             profile = _get_profile_dir()
             os.makedirs(profile, exist_ok=True)
             # Stale Firefox lock files after a crash-restart block relaunch.
@@ -165,7 +164,7 @@ class BrowserSingleton:
                     kwargs["geoip"] = True
                 try:
                     self._camoufox = AsyncCamoufox(**kwargs)
-                    self.browser = await self._camoufox.__aenter__()
+                    self.browser = await bounded(self._camoufox.__aenter__(), 35, "browser_launch")
                     last_err = None
                     break
                 except Exception as e:
@@ -177,9 +176,11 @@ class BrowserSingleton:
                     )
                     try:
                         if self._camoufox is not None:
-                            await self._camoufox.__aexit__(None, None, None)
-                    except Exception:
-                        pass
+                            await bounded(self._camoufox.__aexit__(None, None, None), 3, "launch_cleanup")
+                    except BaseException:
+                        self.recovery_required = True
+                        self.stopped = True
+                        raise BrowserUnavailable("launch_cleanup", restart_required=True) from e
                     self._camoufox = None
                     self.browser = None
                     # Display missing → force headless fallback for next try
@@ -211,30 +212,46 @@ class BrowserSingleton:
         await self.ensure()
         # FIX(hang): browser.new_page() on a stale handle can block forever;
         # cap it so the dead-browser retry in _run_in_tab actually fires.
-        page = await asyncio.wait_for(self.browser.new_page(), timeout=15)
+        page = await bounded(self.browser.new_page(), 15, "new_page")
         if url:
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+                await bounded(page.goto(url, wait_until="domcontentloaded", timeout=30_000), 32, "initial_navigation")
+            except BrowserOperationTimeout:
+                raise
             except Exception as e:
                 log.warning("initial goto failed: %s", e)
         return page
 
-    async def shutdown(self, generation: Optional[int] = None):
-        """Tear the browser down. With `generation`, only if that generation
-        is still the live one (a dead-browser report about an old launch must
-        not kill the relaunched browser others are already using)."""
-        if generation is not None and generation != self.generation:
-            return
-        if self.stopped and self.browser is None:
-            return
+    def invalidate(self, generation: int) -> None:
+        if generation == self.generation:
+            self.stopped = True
+
+    async def _close_locked(self):
+        """Caller owns start lock; never relaunch over an unclosed profile."""
         self.stopped = True
-        if self._camoufox is not None:
-            try:
-                await self._camoufox.__aexit__(None, None, None)
-            except Exception:
-                pass
+        try:
+            if self._camoufox is not None:
+                await bounded(self._camoufox.__aexit__(None, None, None), 3, "browser_shutdown")
+            elif self.browser is not None:
+                await bounded(self.browser.close(), 3, "context_shutdown")
+        except BaseException as exc:
+            self.recovery_required = True
+            log.error("browser quarantine: shutdown incomplete; process restart required")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise BrowserUnavailable("browser_shutdown", restart_required=True) from exc
         self._camoufox = None
         self.browser = None
+        self.recovery_required = False
+
+    async def shutdown(self, generation: Optional[int] = None):
+        # Launch and teardown use the SAME lock. Recheck generation inside it.
+        async with self._start_lock:
+            if generation is not None and generation != self.generation:
+                return
+            if self.browser is None and self._camoufox is None:
+                return
+            await self._close_locked()
 
 
 _pool: Optional[BrowserSingleton] = None
@@ -268,43 +285,56 @@ def _is_dead_browser_error(exc: BaseException) -> bool:
 
 async def _run_in_tab(key: str, url: str, req_id: str,
                       fn: Callable[[object, BrowserSingleton], Awaitable]):
-    """Common tab lifecycle for every solve: key lock (outer, so same-key
-    waiters don't hold worker slots), semaphore (inner), one retry on a dead
-    browser, page cleanup."""
+    """Generic resource lifecycle. Do not replay callbacks after side effects."""
     pool = await get_pool()
     async with pool.keyed(key):
         async with pool.sem:
-            for attempt in (1, 2):
-                page = None
+            page = None
+            gen = pool.generation
+            unhealthy = False
+            try:
+                await pool.ensure()
                 gen = pool.generation
-                try:
-                    page = await pool.new_page(url)
-                    gen = pool.generation
-                    return await fn(page, pool)
-                except Exception as exc:
-                    if attempt == 1 and _is_dead_browser_error(exc):
-                        _step(req_id, f"browser dead, relaunching: {exc}")
-                        await pool.shutdown(gen)
-                        continue
-                    raise
-                finally:
-                    # FIX(hang): on a wedged browser these awaits never
-                    # return, so asyncio.wait_for() in service.py could not
-                    # finish cancelling the task and the client got NO
-                    # response at all (observed: to=90 ->140s client timeout
-                    # instead of a504). Every cleanup step is now hard-capped
-                    # so cancellation always completes and the error mapper
-                    # can answer.
-                    if page is not None:
-                        try:
-                            await asyncio.wait_for(page.unroute_all(), timeout=5)
-                        except Exception:
-                            pass
-                        try:
-                            await asyncio.wait_for(page.close(), timeout=5)
-                        except Exception:
-                            pass
-            raise RuntimeError("_run_in_tab: unreachable")
+                page = await pool.new_page(url)
+                return await fn(page, pool)
+            except asyncio.CancelledError:
+                unhealthy = True
+                pool.invalidate(gen)
+                raise
+            except Exception as exc:
+                unhealthy = (isinstance(exc, (BrowserOperationTimeout, BrowserUnavailable))
+                             or _is_dead_browser_error(exc)
+                             or "probe evaluate hung" in str(exc).lower())
+                if unhealthy:
+                    pool.invalidate(gen)
+                    raise BrowserUnavailable(
+                        getattr(exc, "stage", "page_probe" if "probe evaluate hung" in str(exc).lower()
+                                else "browser_operation"),
+                        restart_required=pool.recovery_required,
+                    ) from exc
+                raise
+            finally:
+                # Cleanup does not replace the original failure with another timeout.
+                if page is not None:
+                    try:
+                        if not await close_page(page):
+                            unhealthy = True
+                    except asyncio.CancelledError:
+                        pool.invalidate(gen)
+                        raise
+                if unhealthy:
+                    pool.invalidate(gen)
+                    try:
+                        await bounded(pool.shutdown(gen), 4, "pool_retirement")
+                    except asyncio.CancelledError:
+                        pool.invalidate(gen)
+                        raise
+                    except Exception as exc:
+                        log.error("[%s] pool retirement failed: %s", req_id, type(exc).__name__)
+                        # A newer generation must never be quarantined by an old task.
+                        if gen == pool.generation:
+                            pool.recovery_required = True
+                            pool.invalidate(gen)
 
 
 # ---------- Turnstile injection ----------
@@ -591,7 +621,7 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
         # every ~4s up to8 tries -> one reload mid-way -> blank-page guard.
         async def _eval(js, cap=7):
             try:
-                return await asyncio.wait_for(page.evaluate(js), timeout=cap)
+                return await bounded(page.evaluate(js), cap, "page_probe")
             except Exception:
                 return None
 
@@ -737,8 +767,8 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                 proxy={"server": proxy},
                 geoip=True,
             )
-            browser = await asyncio.wait_for(cam.__aenter__(), timeout=30)
-            page = await asyncio.wait_for(browser.new_page(), timeout=15)
+            browser = await bounded(cam.__aenter__(), 30, "browser_launch")
+            page = await bounded(browser.new_page(), 15, "new_page")
             try:
                 await page.goto(siteurl, wait_until="domcontentloaded",
                                 timeout=30_000)
@@ -757,17 +787,58 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
         finally:
             if page is not None:
                 try:
-                    await asyncio.wait_for(page.close(), timeout=5)
+                    await bounded(page.close(), 2, "page_close")
                 except Exception:
                     pass
             if cam is not None:
                 try:
-                    await asyncio.wait_for(
-                        cam.__aexit__(None, None, None), timeout=10)
+                    await bounded(
+                        cam.__aexit__(None, None, None), 3, "browser_shutdown")
                 except Exception:
                     pass
 
-    return await _run_in_tab(siteurl, siteurl, req_id, run)
+    # ALWAYS ephemeral for challenges: the shared warm browser wedges after
+    # loading a challenge page (subsequent browser.new_page() hangs until a
+    # service restart — observed as solve timeouts at exactly15s). A
+    # short-lived camoufox isolates each challenge from the warm pool.
+    cam = None
+    page = None
+    try:
+        kwargs = dict(
+            headless=_headless_mode(),
+            humanize=True,
+            os=["windows", "macos", "linux"],
+            locale="en-US",
+            exclude_addons=[DefaultAddons.UBO],
+        )
+        if proxy:
+            kwargs["proxy"] = {"server": proxy}
+            kwargs["geoip"] = True
+        cam = AsyncCamoufox(**kwargs)
+        browser = await bounded(cam.__aenter__(), 30, "browser_launch")
+        page = await bounded(browser.new_page(), 15, "new_page")
+        try:
+            await page.goto(siteurl, wait_until="domcontentloaded", timeout=30_000)
+        except Exception as e:
+            _step(req_id, f"initial goto failed: {e}")
+
+        class _Shim:
+            pass
+        shim = _Shim()
+        shim.browser = browser
+        return await run(page, shim)
+    finally:
+        if page is not None:
+            try:
+                await bounded(page.close(), 2, "page_close")
+            except Exception:
+                pass
+        if cam is not None:
+            try:
+                await bounded(
+                    cam.__aexit__(None, None, None), 3, "browser_shutdown")
+            except Exception:
+                pass
 
 
 # ---------- reCAPTCHA v3 (Boterdrop pattern) ----------

@@ -1,3 +1,7 @@
+> **Actual HTTP follow-up test:** [LIVE_TEST_REPORT.md](LIVE_TEST_REPORT.md).
+> `/solve` passed official dummy-key integration and real Siteverify checks.
+> This is not proof of a production challenge solve; build ID remains unchanged.
+
 > **Runtime lifecycle v2:** Read [RUNTIME_FIX.md](RUNTIME_FIX.md) and [DEPLOY.md](DEPLOY.md).
 > Confirm startup release `solver-runtime-v2`, build `7ff4ae542bfa5af6`.
 > Existing endpoint descriptions below do not constitute a solving guarantee.

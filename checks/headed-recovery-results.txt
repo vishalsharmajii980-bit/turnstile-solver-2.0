@@ -1,0 +1,18 @@
+INFO:service:db loaded: 0 ban(s), stats={'in_flight': 0, 'solved': 0, 'errors': 0, 'challenges': 0}
+INFO:solver:launching camoufox profile=/home/user/.cache/solver-browser-tmp/browser-recovery-tvc1y9p_/profile headless=False proxy=- DISPLAY=:93
+INFO:solver:camoufox ready (gen 1)
+[solver] browser warm, MAX_WORKERS=1
+INFO:aiohttp.access:127.0.0.1 [24/Dec/2026:18:16:34 +0000] "GET /health HTTP/1.1" 200 420 "-" "Python/3.13 aiohttp/3.14.5"
+INFO:aiohttp.access:127.0.0.1 [24/Dec/2026:18:16:34 +0000] "GET /stats HTTP/1.1" 401 224 "-" "Python/3.13 aiohttp/3.14.5"
+INFO:aiohttp.access:127.0.0.1 [24/Dec/2026:18:16:34 +0000] "GET /stats HTTP/1.1" 200 389 "-" "Python/3.13 aiohttp/3.14.5"
+PASS: real headed startup; HTTP health=200; API key gate=401/200.
+WARNING:lifecycle:page cleanup failed: BrowserOperationTimeout
+WARNING:solver:browser context closed (gen 1)
+INFO:aiohttp.access:127.0.0.1 [24/Dec/2026:18:16:38 +0000] "GET /health HTTP/1.1" 503 444 "-" "Python/3.13 aiohttp/3.14.5"
+PASS: injected callback + page-close hang retired the real browser; no callback replay.
+INFO:solver:launching camoufox profile=/home/user/.cache/solver-browser-tmp/browser-recovery-tvc1y9p_/profile headless=False proxy=- DISPLAY=:93
+INFO:solver:camoufox ready (gen 2)
+INFO:aiohttp.access:127.0.0.1 [24/Dec/2026:18:16:40 +0000] "GET /health HTTP/1.1" 200 420 "-" "Python/3.13 aiohttp/3.14.5"
+PASS: fresh browser generation 1->2; local DOM works; HTTP health recovered=200.
+No external navigation or solve requests were performed.
+WARNING:solver:browser context closed (gen 2)

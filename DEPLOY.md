@@ -68,7 +68,7 @@ python3 checks/test_runtime_lifecycle.py
 
 The optional `checks/smoke_browser.py` requires installed project dependencies, the matching browser installation, and suitable system libraries/cache environment. It opens local HTML only; it is not an app or CAPTCHA test.
 
-**Not verified:** full Docker image build, production solve-route readiness/load, Railway deployment, solve correctness, final destinations, or bundled external Compose services. A local headed startup/recovery test of the real startup/cleanup callbacks and health/auth routes passed, as detailed in `RUNTIME_FIX.md`. Docker is unavailable in the testing sandbox. The source package is prepared for a fresh deployment, not a guarantee of production readiness.
+**Not verified:** full Docker image build, production-site solve readiness/load, Railway deployment, solve correctness, final destinations, or bundled external Compose services. A local headed startup/recovery test of the real startup/cleanup callbacks and health/auth routes passed, as detailed in `RUNTIME_FIX.md`. Docker is unavailable in the testing sandbox. The source package is prepared for a fresh deployment, not a guarantee of production readiness.
 
 No credentials, real `.env`, browser downloads, private database records, `.git`, or runtime caches are included. Read `INSTALL_FIX.md` and `checks/verification-summary.txt` for detailed evidence and limitations.
 
@@ -77,3 +77,7 @@ No credentials, real `.env`, browser downloads, private database records, `.git`
 If `/health` says `restart_required: true`, restart the service process/container. Do not simply increase request timeouts. This safe failure state prevents reuse of a browser whose shutdown could not be confirmed. Hosting health checks do not always restart unhealthy running services automatically. Keep `MAX_WORKERS=2` initially; verify any existing environment override is not still 8/12.
 
 The included `BUILD_INFO.json` must match the source. Do not copy individual old app files over this archive or mount a different `/app` directory. Read `RUNTIME_FIX.md` before intentionally changing source or regenerating the manifest.
+
+## Actual-entrypoint HTTP follow-up
+
+`LIVE_TEST_REPORT.md` records a subsequent actual-entrypoint test of `/solve` with official visible/invisible dummy keys, the expected fail-key timeout, a successful next request, and live Cloudflare Siteverify pass/fail fixtures. All 9 checks passed. This did not change the runtime-v2 application code or build ID; it does not verify `/solve-challenge`, protected production sites, or hosted deployment.

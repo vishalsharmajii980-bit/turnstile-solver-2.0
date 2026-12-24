@@ -1,0 +1,2 @@
+PASS: actual browser launched; local HTML title and DOM verified.
+No external site navigation or solve requests performed.
