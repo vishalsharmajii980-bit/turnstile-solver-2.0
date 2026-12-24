@@ -5,10 +5,10 @@ test_directory_is_not_binary (__main__.PreflightTests.test_directory_is_not_bina
 test_empty_binary (__main__.PreflightTests.test_empty_binary) ... ok
 test_good_manifest (__main__.PreflightTests.test_good_manifest) ... ok
 test_invalid_json (__main__.PreflightTests.test_invalid_json) ... ok
-test_manifest_round_trip_via_cli (__main__.PreflightTests.test_manifest_round_trip_via_cli) ... [preflight] browser installation OK: {"schema": 1, "executable": "/tmp/tmpemi0vky4/browser-fixture", "executable_size": 17, "packages": {"camoufox": "test", "playwright": "test", "fpgen": "test"}}
-[preflight] browser installation OK: {"schema": 1, "executable": "/tmp/tmpemi0vky4/browser-fixture", "executable_size": 17, "packages": {"camoufox": "test", "playwright": "test", "fpgen": "test"}}
+test_manifest_round_trip_via_cli (__main__.PreflightTests.test_manifest_round_trip_via_cli) ... [preflight] browser installation OK: {"schema": 1, "executable": "/tmp/tmp8_xeiv1p/browser-fixture", "executable_size": 17, "packages": {"camoufox": "test", "playwright": "test", "fpgen": "test"}}
+[preflight] browser installation OK: {"schema": 1, "executable": "/tmp/tmp8_xeiv1p/browser-fixture", "executable_size": 17, "packages": {"camoufox": "test", "playwright": "test", "fpgen": "test"}}
 ok
-test_matching_expected_build (__main__.PreflightTests.test_matching_expected_build) ... [preflight] browser installation OK: {"schema": 1, "executable": "/tmp/tmpp4luyu6k/browser-fixture", "executable_size": 17, "packages": {"camoufox": "test", "playwright": "test", "fpgen": "test"}}
+test_matching_expected_build (__main__.PreflightTests.test_matching_expected_build) ... [preflight] browser installation OK: {"schema": 1, "executable": "/tmp/tmpe_swt95p/browser-fixture", "executable_size": 17, "packages": {"camoufox": "test", "playwright": "test", "fpgen": "test"}}
 ok
 test_missing_binary (__main__.PreflightTests.test_missing_binary) ... ok
 test_missing_manifest (__main__.PreflightTests.test_missing_manifest) ... ok
@@ -22,6 +22,6 @@ test_wrong_expected_build (__main__.PreflightTests.test_wrong_expected_build) ..
 ok
 
 ----------------------------------------------------------------------
-Ran 17 tests in 0.011s
+Ran 17 tests in 0.007s
 
 OK

@@ -6,6 +6,7 @@ set -e
 # Packaging validation only: fail before starting display/app retry loops.
 # No runtime downloads or package upgrades are performed here.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+python3 "${SCRIPT_DIR}/release_info.py" --verify
 python3 "${SCRIPT_DIR}/browser_preflight.py"
 
 DISP_NUM="${XVFB_DISPLAY:-99}"

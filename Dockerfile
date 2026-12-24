@@ -3,7 +3,7 @@ FROM python:3.13-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONWARNINGS=ignore \
-    MAX_WORKERS=8 \
+    MAX_WORKERS=2 \
     PORT=9988 \
     HEADLESS=false \
     XDG_CACHE_HOME=/opt/browser-cache \
@@ -64,8 +64,8 @@ RUN mkdir -p "$XDG_CACHE_HOME" "$TMPDIR" \
 
 COPY app ./app
 COPY web ./web
-COPY entrypoint.sh ./
-RUN chmod +x entrypoint.sh
+COPY entrypoint.sh release_info.py BUILD_INFO.json ./
+RUN python release_info.py --verify && chmod +x entrypoint.sh
 
 EXPOSE 9988
 

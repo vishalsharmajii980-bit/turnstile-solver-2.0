@@ -1,81 +1,208 @@
-# Solver browser-install/startup packaging fix
+> **Runtime lifecycle v2:** Read [RUNTIME_FIX.md](RUNTIME_FIX.md) and [DEPLOY.md](DEPLOY.md).
+> Confirm startup release `solver-runtime-v2`, build `7ff4ae542bfa5af6`.
+> Existing endpoint descriptions below do not constitute a solving guarantee.
 
-## Kya fix hua
+> **Updated deployment package:** Start with [DEPLOY.md](DEPLOY.md).
+> The browser install/startup fix is already applied. Do not run an unpinned
+> browser fetch from the older manual-install examples below.
+> Packaging test scope and limitations: [INSTALL_FIX.md](INSTALL_FIX.md).
 
-Attached log `logs.1798133967200.log` mein Xvfb ready hai, lekin app startup par `CamoufoxNotInstalled` aata hai. Requested directory `159.0-beta.48-712e6b1c` hai. Repeated launch attempts missing file install nahi kar sakte.
+# Violetics Solver
 
-This package changes **packaging/startup validation only**. It does not alter challenge-solving logic, add evasion, or change the application's API authentication policy.
+HTTP service that solves Cloudflare Turnstile, clears Cloudflare JS /
+interactive challenges, mints reCAPTCHA v3 tokens and fetches AWS WAF tokens.
 
-### Findings reproduced locally
+- Browser: [Camoufox](https://github.com/daijro/camoufox) (stealth Firefox),
+  headed under Xvfb, one warm instance with a persistent profile.
+- JS challenges are delegated to [Byparr](https://github.com/ThePhaseless/Byparr)
+  when configured; Camoufox is the fallback.
+- Egress through Cloudflare WARP (HTTP proxy) in the compose stack.
 
-1. A plain `python -m camoufox fetch` selected `159.0-beta.48`. Its downloaded browser directory contained `camoucat-bin`, while the pinned Python wrapper resolves `camoufox-bin`. Preflight still failed after a successful download. This reproduces the logged missing-executable condition without requiring a cache-volume explanation.
-2. Separately, fetching into this sandbox's ~1 GB `/tmp` tmpfs failed with `No space left on device` for an approximately 1.3 GB archive, **but the fetch CLI returned exit code 0**. Thus a Docker `RUN ... && camoufox fetch` can pass despite a failed browser installation. The supplied production log does not establish that production had the same disk-space issue.
-3. Explicitly fetching and then activating the matching Linux x86_64 asset `official/stable/159.0-beta.43-9315ff33` produced the executable expected by `camoufox==0.5.6`. No binary renaming or compatibility symlinks were used.
+## Quick start
 
-## Files to replace/add
-
-From this package, copy these **three files into your existing solver repository root**:
-
-- Replace `Dockerfile`.
-- Replace `entrypoint.sh`.
-- Add `browser_preflight.py`.
-
-Keep your existing `app/`, `web/`, and `requirements.txt`. This is not a complete replacement repository.
-
-Alternatively, from an unchanged matching checkout:
-
-```sh
-git apply --check /path/to/startup-packaging.patch
-git apply /path/to/startup-packaging.patch
+```bash
+git clone git@github.com:cv3inx/turnstile-solver.git
+cd turnstile-solver
+cp .env.example .env      # set API_KEY before exposing it
+docker compose up -d
+curl http://127.0.0.1:9988/health
 ```
 
-Choose copying OR applying the patch, not both. If the patch check fails, do not force it: compare against your current Dockerfile/entrypoint first. Workspace copies have already been changed; do not apply twice there. Pre-existing modifications to `app/solver.py` were deliberately excluded from this package.
+Containers: `violetics-solver` (bound to `127.0.0.1:9988`), `violetics-byparr`
+and `violetics-warp` (internal network only). The solver starts after WARP and
+Byparr report healthy. Playground UI at `http://127.0.0.1:9988/`
+(append `?api_key=...` when `API_KEY` is set).
 
-## What the changes do
+Without Docker:
 
-- Keep browser cache at the same explicit path during build and runtime: `XDG_CACHE_HOME=/opt/browser-cache`.
-- Use `TMPDIR=/opt/browser-tmp`, avoiding this sandbox's small `/tmp` tmpfs. The selected location must actually be disk-backed on your deployment.
-- Pin the browser asset as well as the Python packages; avoid implicit latest-release binary renaming.
-- Fetch the exact asset, activate it, verify its directory/file/executable bit, and write a build manifest. A false-success fetch cannot silently pass this check.
-- Before Xvfb/app startup, validate the browser and compare its resolved path, binary size, and relevant Python package versions against the build manifest.
-- No automatic downloads, package upgrades, or browser launches are performed by runtime preflight.
-
-The manifest is an installation-consistency check, not a cryptographic integrity/security audit, complete shared-library check, or proof of browser/API readiness. External orchestrator restart policies may still restart a failing container; preflight does not disable those policies.
-
-## Deployment checklist
-
-1. Replace/add the three files and commit/push to the repository your deployment actually builds.
-2. Perform a **fresh image build/redeploy**, not just a restart of the old image. Select the Dockerfile builder if your platform offers multiple builders. No credentials or access to the deployment platform were used here.
-3. Do not mount a blank/old volume over `/opt/browser-cache` or `/app`. Do not override `XDG_CACHE_HOME`, `BROWSER_MANIFEST`, or `TMPDIR` inconsistently. If you intentionally change them, rebuild and validate again.
-4. The image defaults to root, as the previous Dockerfile did. If your runtime uses another UID, set appropriate read/execute permissions for the browser and write permissions for its temporary/profile directories; do not make all paths world-writable.
-5. Configure a strong new `API_KEY` in your platform's environment-variable settings and update legitimate clients to send it using the existing documented API-key mechanism. **Do not use a real secret as a Docker build argument or commit it.** This package does not choose or install a secret for you.
-6. In build logs, require `[preflight] browser installation OK`. At runtime, require preflight success, display readiness (if headed), and successful app startup. Do not treat a pre-start `listening` log message alone as readiness.
-
-The asset pin here was tested on **Linux x86_64**. For ARM64, select/test the appropriate content-qualified asset and override the Docker build argument `CAMOUFOX_BROWSER`; the default hash identifies the tested x86_64 asset. Do not remove the expected-build check to force another artifact through.
-
-A compatibility pin is not a promise of current security support. Review upstream browser/security releases and validate the matching wrapper/browser pair before updating. Do not silently switch to another downloaded fork or latest release.
-
-## Tests actually performed
-
-- Reproduced missing browser with the real pinned Python package.
-- Reproduced `No space left on device` plus misleading fetch exit 0.
-- Reproduced beta.48 binary-name mismatch after a successful disk-backed download.
-- Ran the final explicit asset fetch/activation sequence from a clean browser cache.
-- Build preflight and subsequent runtime-manifest check passed.
-- Installed the system GTK libraries needed in this sandbox (the project Dockerfile already lists them).
-- Actual binary `--version`: `Camoufox Camoufox 159.0-beta.43`.
-- Actual browser launched through Playwright, rendered local HTML, passed title/DOM assertions, and closed. External page requests were blocked in that test.
-- 17 offline preflight tests passed; shell syntax and Python compilation passed.
-- Patch applicability checked against the repository baseline.
-
-**Not tested:** a full Docker image build (Docker is unavailable in this sandbox), the full headed app/API on the deployment platform, or any CAPTCHA/shortener solve. These results demonstrate the isolated browser packaging repair, not a production or end-to-end solving guarantee.
-
-Optional tests included:
-
-```sh
-python3 test_browser_preflight.py
-# Requires installed project browser dependencies and the correct cache environment:
-python3 smoke_browser.py
+```bash
+sudo apt install xvfb
+pip install -r requirements.txt && python -m camoufox fetch
+python -m app
 ```
 
-See `test-results.txt`, `browser-smoke-test.txt`, and `verification-summary.txt` for the recorded checks. No credentials, database configuration, or application caches are bundled.
+## Configuration
+
+All values are environment variables. Defaults in `.env.example`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `9988` | HTTP port (container) |
+| `SOLVER_HOST_PORT` | `9988` | Host port published by compose (maps to container 9988). Change this on a box that already uses 9988 without editing docker-compose.yml. |
+| `MAX_WORKERS` | `8` | Max concurrent browser tabs. Same sitekey is serialised; different sitekeys run in parallel. |
+| `MAX_BODY_BYTES` | `65536` | Max request body |
+| `LOG_LEVEL` | `INFO` | `DEBUG` adds per-step solve progress |
+| `API_KEY` | unset | When set, every path except `/health` needs it via `X-API-Key` header or `?api_key=`. |
+| `RATE_LIMIT_PER_MIN` | `0` (off) | Admitted solve requests per minute per client IP. Exceeding it bans the IP. `0` = off, and bans are neither issued nor enforced. |
+| `MAX_CONCURRENT_PER_IP` | `0` (off) | In-flight solves per client IP. `0` = off. |
+| `BAN_SECONDS` | `86400` | Ban length. Bans persist in SQLite. |
+
+Toggle anti-abuse from `.env` then `docker compose up -d solver` (no rebuild): `RATE_LIMIT_PER_MIN=10` enables limit + bans, `RATE_LIMIT_PER_MIN=0` disables both.
+| `RATE_LIMIT_BYPASS_IPS` | unset | Client IPs / CIDRs (comma separated, e.g. `1.2.3.4, 10.0.0.0/8`) that skip rate limit, ban and concurrency checks entirely — for your own servers. Matches the verified client IP (the usual XFF rules apply first), never a raw header. Everyone behind the same NAT/proxy bypasses too, so pair with `API_KEY` when the port is reachable by others. |
+| `SOLVER_BIND` | `127.0.0.1` | Interface the port publishes on (compose interpolates it from `.env`). Keep loopback behind a reverse proxy; set `0.0.0.0` only with `API_KEY` when your own servers must reach it directly (e.g. over a tailnet). |
+| `DB_PATH` | `/data/solver.db` | SQLite file for bans and counters |
+| `ALLOW_PRIVATE_TARGETS` | unset | `1` allows `siteurl` on loopback / private / link-local hosts (dev only). |
+| `SOLVER_PROXY` | unset | Outbound HTTP proxy for the browser and Byparr, e.g. `http://warp:8080` |
+| `CHALLENGE_PROXY_URL` | unset | Byparr / FlareSolverr base URL. When set, `/solve-challenge` delegates to it. |
+| `CHALLENGE_PROXY_KIND` | `byparr` | `byparr` (timeouts in s) or `flaresolverr` (timeouts in ms) |
+| `TS_PROFILE_DIR` | `/tmp/ts_profile` | Persistent Camoufox profile |
+| `HEADLESS` | `false` | `false` = headed under Xvfb. `true` = headless; real CF widgets usually refuse to mount. |
+
+## API reference
+
+All endpoints take and return JSON. Send `X-API-Key: <key>` when `API_KEY` is set.
+
+Common request fields:
+
+| Field | Type | Notes |
+|---|---|---|
+| `siteurl` | string | Required. `http`/`https`, public host. |
+| `sitekey` | string | Required on `/solve`, `/recaptcha-v3`. `[A-Za-z0-9_-]{1,128}` |
+| `timeout` | int | Seconds, clamped to `5..180`, default `45`. Covers the whole request including queueing. Server aborts at `timeout + 15` s. Set your HTTP client timeout above that. |
+
+Every response carries `elapsed` (seconds). Errors:
+
+```json
+{ "error": "solve timeout", "error_code": "timeout", "elapsed": 45.2 }
+```
+
+| `error_code` | HTTP | Meaning |
+|---|---|---|
+| `bad_request` | 400 | Invalid JSON, missing or malformed field, disallowed `siteurl` |
+| `unauthorized` | 401 | `API_KEY` set and missing or wrong |
+| `banned` | 429 | IP exceeded `RATE_LIMIT_PER_MIN`. `retry_after` in seconds. |
+| `too_many_concurrent` | 429 | IP at `MAX_CONCURRENT_PER_IP` in-flight solves |
+| `browser_error` | 503 | Browser closed or navigation failed. Retry. |
+| `timeout` | 504 | Not solved within `timeout` |
+| `solver_error` | 500 | Internal failure. Detail in server log only. |
+
+### `POST /solve` — Turnstile token
+
+```json
+{ "sitekey": "0x4AAAAAAC3x1HiBz5IFyj7s", "siteurl": "https://www.example.com/",
+  "timeout": 45, "action": "login", "cdata": "optional" }
+```
+
+`action`, `cdata`: optional, `[A-Za-z0-9_-]{1,255}`. The widget is rendered on
+a host page served under the `siteurl` origin (route interception; the real
+site is never fetched), so pass the URL the sitekey is bound to.
+
+```json
+{ "token": "1.abc...xyz", "elapsed": 6.14 }
+```
+
+### `POST /solve-challenge` — clear "Just a moment..."
+
+```json
+{ "siteurl": "https://api.example.com/docs", "timeout": 45 }
+```
+
+```json
+{
+  "url": "https://api.example.com/docs/",
+  "title": "Example API",
+  "user_agent": "Mozilla/5.0 ...",
+  "cookies": [ { "name": "cf_clearance", "value": "...", "domain": ".example.com",
+                 "path": "/", "expires": 1811226000 } ],
+  "html": "<!doctype html>...",
+  "elapsed": 15.52
+}
+```
+
+Reuse `cf_clearance` together with `user_agent`; Cloudflare rejects the cookie
+under a different UA. Extensionless paths are retried with a trailing slash.
+
+### `POST /recaptcha-v3` — reCAPTCHA v3 token
+
+```json
+{ "sitekey": "6Lc...", "siteurl": "https://www.example.com/", "action": "verify", "timeout": 45 }
+```
+
+`action`: optional, `[A-Za-z0-9_/]{1,64}`, default `verify`.
+
+```json
+{ "token": "03AFcWeA...", "elapsed": 4.02 }
+```
+
+### `POST /aws-token` — AWS WAF token
+
+```json
+{ "siteurl": "https://www.example.com/", "timeout": 45 }
+```
+
+```json
+{ "token": "...", "cookie": "aws-waf-token=...", "user_agent": "Mozilla/5.0 ...",
+  "url": "https://www.example.com/", "elapsed": 5.31 }
+```
+
+### `GET /health` — no auth
+
+```json
+{ "status": "ok", "warp": "on", "mode": "byparr", "proxy_url": "http://byparr:8191",
+  "in_flight": 0, "solved": 30, "errors": 1, "challenges": 11 }
+```
+
+`mode` is `camoufox` when no challenge proxy is configured. `warp` is
+`on` / `off` / `unknown`, refreshed every 30 s.
+
+### `GET /stats`
+
+Counters, uptime, success rate, latency (`avg`, `p50`, `p95` in ms) and the
+last 50 request events. Used by the playground.
+
+## Logging
+
+One line per request on stdout:
+
+```
+✓ 1a2b3c4d turnstile  200   3.21s  1.2.3.4  https://www.example.com/ key=0x4AAAAAAA…  → token 1.1Tqrqdr...26cb55 (538 chars)
+✗ cdd14513 challenge  504  45.10s  1.2.3.4  https://api.example.com/docs  → error: solve timeout
+```
+
+Failed solves log the full trace server-side; clients get the sanitised
+`error_code` only. `LOG_LEVEL=DEBUG` adds per-step progress.
+
+## Production notes
+
+- Set `API_KEY`. Without it solve endpoints and `/stats` are open to anyone
+  reaching the port.
+- Keep the port on loopback (compose default) behind a reverse proxy for TLS.
+  `X-Forwarded-For` is trusted only when the direct peer is a private or
+  loopback address.
+- `--shm-size=1gb` is required; Firefox crashes on the default 64 MB `/dev/shm`.
+- `/tmp/ts_profile` holds Cloudflare cookies. Treat the volume as sensitive.
+- `playwright` is pinned to 1.54.0; newer drivers crash on real Cloudflare pages.
+
+## Layout
+
+```
+app/service.py       aiohttp HTTP layer: auth, rate limit, validation, logging
+app/solver.py        Camoufox automation + Byparr delegation
+app/db.py            SQLite persistence (bans, counters)
+web/templates/       Playground UI
+docker-compose.yml   warp + solver + byparr
+```
+
+## License
+
+MIT

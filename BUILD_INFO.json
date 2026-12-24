@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "release": "solver-runtime-v2",
+  "build_id": "7ff4ae542bfa5af6",
+  "sources": {
+    "Dockerfile": "f659dc47bdbb0ad2d7c9b6b260df6fcd95bcc69783bdcf215f09802d92681bde",
+    "entrypoint.sh": "5c0f62b781ed4b425060a9e3ffbffdf02e3f209f5ae6f9c1ef4cde9c29937cd0",
+    "requirements.txt": "e10d2a78ef93241aeb531a8b62b8d36b5d106731630a491b3ca7ce3d0d1be70f",
+    "browser_preflight.py": "a2ff61e0b65553d8395e6db020034ca7edb89e713e46c415bb7b1ed3a1751c1a",
+    "release_info.py": "8a9342b12dee646c63342e95269ba1fab27312589c3085e2151e2447bac0bb0a",
+    "app/__init__.py": "3130126c96d3e7928d4b536f1496aa7b87adf24ad086909c4f8262838cf1f618",
+    "app/__main__.py": "d3ee5a379dca2d3c8cd62176c52feac899c21bc74e2805831e1c12b0257e4ce9",
+    "app/db.py": "3943156a7e429d1184ebf5a1cc6a37656891bd11cdd692f2702b099307841c7d",
+    "app/lifecycle.py": "a66fe5afefb5402ed1899ceca83899926b7cc60b20e7d0964c866ad30a2426de",
+    "app/service.py": "9d54ced9098607ac5dba9b4ea0b9eb5c0102db12e8d6b5028fabfe19e274a71b",
+    "app/solver.py": "87884dc12c5b535671fd5b5a3c1c3204b2757185a94e33bcd84b800bee82a9cf"
+  }
+}
