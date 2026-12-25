@@ -603,7 +603,14 @@ async def handle_health(request: web.Request) -> web.Response:
         body.update(mode="camoufox", max_concurrent=MAX_WORKERS)
     from . import solver as _solver
     pool = _solver._pool
-    browser_ok = pool is not None and pool._is_alive() and not pool.recovery_required
+    browser_ok = (
+        pool is not None
+        and not pool.recovery_required
+        and (
+            pool._is_alive()
+            or (getattr(pool, "_parked_for_challenge", False) and not getattr(pool, "_closing", False))
+        )
+    )
     body["browser_ready"] = browser_ok
     body["restart_required"] = bool(pool and pool.recovery_required)
     if not browser_ok:
@@ -689,6 +696,7 @@ async def on_cleanup(app):
     from . import solver as _s
     if _s._pool is None:
         return
+    _s._pool._closing = True
     await _s._pool.shutdown()
 
 

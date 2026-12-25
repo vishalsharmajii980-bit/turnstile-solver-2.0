@@ -18,6 +18,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         xvfb \
         xauth \
         x11-utils \
+        xdotool \
+        scrot \
+        dbus \
         dumb-init \
         ca-certificates \
         fonts-liberation \
@@ -27,6 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgtk-3-0 \
         libdbus-glib-1-2 \
         libxt6 \
+        libxtst6 \
+        libx11-6 \
         libasound2 \
         libx11-xcb1 \
         libxcomposite1 \
