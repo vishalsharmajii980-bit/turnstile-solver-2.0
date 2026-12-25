@@ -763,6 +763,14 @@
                   spellcheck="false"
                 />
               </div>
+              <div class="field">
+                <label for="c_proxy">Egress Proxy (opt)</label>
+                <input
+                  id="c_proxy"
+                  placeholder="http://user:pass@host:port"
+                  spellcheck="false"
+                />
+              </div>
               <div class="field-row">
                 <div class="field">
                   <label for="c_to">Timeout (s)</label
@@ -958,12 +966,15 @@
           return { endpoint: "/solve", body };
         }
         if (kind === "challenge") {
+          const body = {
+            siteurl: $("c_url").value.trim(),
+            timeout: parseInt($("c_to").value) || 60,
+          };
+          const px = $("c_proxy").value.trim();
+          if (px) body.proxy = px;
           return {
             endpoint: "/solve-challenge",
-            body: {
-              siteurl: $("c_url").value.trim(),
-              timeout: parseInt($("c_to").value) || 60,
-            },
+            body,
           };
         }
         let body;
@@ -1030,10 +1041,13 @@
           setMeta(r.status, ms, data && data.elapsed);
           $("out").textContent =
             typeof data === "string" ? data : JSON.stringify(data, null, 2);
-          setStatus(
-            r.ok ? "ok" : "err",
-            r.ok ? `ok ${r.status}` : `error ${r.status}`,
-          );
+          if (r.ok) {
+            setStatus("ok", `ok ${r.status}`);
+          } else if (data && data.error_code === "destination_blocked") {
+            setStatus("err", `blocked ${r.status}`);
+          } else {
+            setStatus("err", `error ${r.status}`);
+          }
           refreshStats();
         } catch (e) {
           setMeta("net-err", performance.now() - t0, null);
@@ -1147,6 +1161,7 @@ func main() {
         "s_to",
         "s_action",
         "c_url",
+        "c_proxy",
         "c_to",
         "r_ep",
         "r_body",

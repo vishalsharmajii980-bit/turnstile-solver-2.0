@@ -38,7 +38,17 @@ import aiohttp
 from camoufox import DefaultAddons
 from camoufox.async_api import AsyncCamoufox
 
-from .lifecycle import bounded, close_page, BrowserOperationTimeout, BrowserUnavailable
+from .lifecycle import (
+    BrowserOperationTimeout,
+    BrowserUnavailable,
+    DestinationBlockedError,
+    bounded,
+    close_camoufox_cleanly,
+    close_page,
+    install_playwright_transport_guard,
+    terminate_pids,
+    track_camoufox_pids,
+)
 from .visual_turnstile import (
     DEFAULT_HEIGHT,
     DEFAULT_WIDTH,
@@ -111,6 +121,8 @@ class BrowserSingleton:
         self._parked_for_challenge = False
         self._closing = False
         self._rewarm_task: Optional[asyncio.Task] = None
+        self._tracked_pids: set[int] = set()
+        self._profile_dir: str = ""
         # Bumped on every launch. A solve that saw the browser die passes the
         # generation it was using to shutdown(); if another solve already
         # relaunched, the request is ignored instead of killing the new browser.
@@ -137,6 +149,7 @@ class BrowserSingleton:
 
     async def ensure(self):
         async with self._start_lock:
+            install_playwright_transport_guard()
             self._parked_for_challenge = False
             self._closing = False
             if self._is_alive():
@@ -147,6 +160,7 @@ class BrowserSingleton:
                 log.warning("browser handle stale; closing before relaunch")
                 await self._close_locked()
             profile = _get_profile_dir()
+            self._profile_dir = profile
             os.makedirs(profile, exist_ok=True)
             # Stale Firefox lock files after a crash-restart block relaunch.
             for stale in ("lock", ".parentlock", "parent.lock"):
@@ -203,6 +217,7 @@ class BrowserSingleton:
                 try:
                     self._camoufox = AsyncCamoufox(**kwargs)
                     self.browser = await bounded(self._camoufox.__aenter__(), 35, "browser_launch")
+                    self._tracked_pids = track_camoufox_pids(self._camoufox, profile)
                     last_err = None
                     break
                 except Exception as e:
@@ -221,6 +236,7 @@ class BrowserSingleton:
                         raise BrowserUnavailable("launch_cleanup", restart_required=True) from e
                     self._camoufox = None
                     self.browser = None
+                    self._tracked_pids = set()
                     # Display missing → force headless fallback for next try
                     if "cannot open display" in msg or "display" in msg:
                         log.warning(
@@ -267,22 +283,42 @@ class BrowserSingleton:
     async def _close_locked(self):
         """Caller owns start lock; never relaunch over an unclosed profile."""
         self.stopped = True
+        if self._closing:
+            graceful, killed = await close_camoufox_cleanly(
+                self._camoufox,
+                self.browser,
+                self._tracked_pids,
+                profile_dir=self._profile_dir,
+                stage="browser_shutdown",
+                browser_timeout=3.5,
+                driver_timeout=2.0,
+            )
+            if not graceful and killed:
+                log.debug("browser shutdown force-killed lingering pids=%s", killed)
+            self._camoufox = None
+            self.browser = None
+            self._tracked_pids = set()
+            self.recovery_required = False
+            return
         try:
             if self._camoufox is not None:
                 await bounded(self._camoufox.__aexit__(None, None, None), 3, "browser_shutdown")
             elif self.browser is not None:
                 await bounded(self.browser.close(), 3, "context_shutdown")
         except BaseException as exc:
-            if self._closing:
-                log.debug("browser shutdown during process exit: %s", exc)
-            else:
-                self.recovery_required = True
-                log.error("browser quarantine: shutdown incomplete; process restart required")
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                raise BrowserUnavailable("browser_shutdown", restart_required=True) from exc
+            if self._tracked_pids:
+                await asyncio.to_thread(terminate_pids, self._tracked_pids, 0.3)
+            self._camoufox = None
+            self.browser = None
+            self._tracked_pids = set()
+            self.recovery_required = True
+            log.error("browser quarantine: shutdown incomplete; process restart required")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise BrowserUnavailable("browser_shutdown", restart_required=True) from exc
         self._camoufox = None
         self.browser = None
+        self._tracked_pids = set()
         self.recovery_required = False
 
     async def park_for_challenge(self) -> bool:
@@ -290,6 +326,7 @@ class BrowserSingleton:
         background rewarm) so an isolated headed /solve-challenge browser gets
         100% CPU and RAM on small containers. Returns True iff caller should
         schedule a background rewarm afterwards."""
+        install_playwright_transport_guard()
         # Cancel any pending/recently-started background rewarm first so two
         # back-to-back /solve-challenge requests never overlap a warm launch.
         rewarm = self._rewarm_task
@@ -314,23 +351,29 @@ class BrowserSingleton:
             # Advance generation before closing so the context "close" callback
             # does not mark this intentional park as an unexpected crash.
             self.generation += 1
-            try:
-                if self._camoufox is not None:
-                    await bounded(self._camoufox.__aexit__(None, None, None), 4, "browser_park")
-                elif self.browser is not None:
-                    await bounded(self.browser.close(), 4, "context_park")
-            except BaseException as exc:
-                log.warning("browser park close failed (%s); releasing handle", exc)
-                try:
-                    if self.browser is not None:
-                        await bounded(self.browser.close(), 1, "park_force_close")
-                except Exception:
-                    pass
+            t0 = time.monotonic()
+            graceful, killed = await close_camoufox_cleanly(
+                self._camoufox,
+                self.browser,
+                self._tracked_pids,
+                profile_dir=self._profile_dir,
+                stage="browser_park",
+                browser_timeout=4.5,
+                driver_timeout=2.5,
+            )
+            elapsed = time.monotonic() - t0
+            if graceful and not killed:
+                log.info("parked idle warm browser cleanly in %.2fs while running isolated challenge browser", elapsed)
+            else:
+                log.warning(
+                    "parked warm browser with forced cleanup in %.2fs (killed_pids=%s); browser resources released",
+                    elapsed, killed,
+                )
             self._camoufox = None
             self.browser = None
+            self._tracked_pids = set()
             self.stopped = False
             self._parked_for_challenge = True
-            log.info("parked idle warm browser while running isolated challenge browser")
             return True
 
     def schedule_rewarm(self) -> None:
@@ -347,7 +390,7 @@ class BrowserSingleton:
             try:
                 # Brief debounce so back-to-back /solve-challenge requests cancel
                 # the timer instantly without spinning up an extra Camoufox.
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(1.5)
                 if self._closing or self._is_alive():
                     return
                 await self.ensure()
@@ -566,6 +609,310 @@ def _is_challenge_page_body(title: str, html_str: str) -> bool:
             and "/cdn-cgi/challenge-platform/" in hlow)
 
 
+# Destination block / error page detectors.
+# Distinguishes genuine cleared content from origin blocks (e.g. WordPress
+# alpha-redirect-connector 'Access unavailable' / .arm-block-card), Cloudflare
+# WAF/1020 blocks, HTTP 4xx/5xx responses, and Firefox network error pages —
+# while avoiding false negatives on normal 200 OK articles discussing HTTP errors.
+_BLOCK_TITLE_RE = re.compile(
+    r"^\s*(?:"
+    r"access\s+unavailable|"
+    r"access\s+(?:denied|forbidden|restricted|blocked)|"
+    r"403\s+forbidden|403\s+error|401\s+unauthorized|429\s+too\s+many|"
+    r"attention\s+required|"
+    r"sorry,?\s+you\s+have\s+been\s+blocked|you\s+have\s+been\s+blocked|"
+    r"error\s*10(?:06|09|15|16|20)|error\s*52[1-6]|"
+    r"request\s+(?:blocked|rejected|denied)|blocked\s+by\b|"
+    r"just\s+a\s+moment\b|"
+    r"problem\s+loading\s+page|problemloadingpage|server\s+not\s+found|"
+    r"connection\s+was\s+reset|connection\s+timed\s*out|"
+    r"server\s+is\s+not\s+responding|unable\s+to\s+connect|"
+    r"secure\s+connection\s+failed|"
+    r"not\s+available\s+in\s+your\s+(?:country|region)|"
+    r"dns\s+points\s+to\s+prohibited\s+ip|"
+    r"502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout"
+    r")\b",
+    re.I,
+)
+
+_BLOCK_BODY_MARKER_RE = re.compile(
+    r"arm-block-card|"
+    r"access\s+to\s+this\s+website\s+is\s+currently\s+unavailable|"
+    r"cf-error-details|cf-error-code|"
+    r"problemloadingpage|errorPageContent|errorFooter|network-error|tab-not-found|"
+    r"dns\s+points\s+to\s+prohibited\s+ip|"
+    r"you\s+have\s+been\s+blocked\s+from\s+accessing",
+    re.I,
+)
+
+_SHORT_BLOCK_BODY_RE = re.compile(
+    r"sorry,?\s+you\s+have\s+been\s+blocked|"
+    r"you\s+have\s+been\s+blocked|"
+    r"your\s+access\s+to\s+this\s+(?:site|page|website)\s+has\s+been\s+(?:restricted|blocked|denied)|"
+    r"automated\s+(?:access|requests?)\s+(?:is|are)\s+not\s+allowed|"
+    r"unusual\s+traffic\s+from\s+your\s+computer\s+network|"
+    r"checking\s+if\s+the\s+site\s+connection\s+is\s+secure|"
+    r"access\s+to\s+this\s+website\s+is\s+currently\s+unavailable|"
+    r"website\s+is\s+currently\s+unavailable",
+    re.I,
+)
+
+
+def _short_text(s: str, limit: int = 120) -> str:
+    clean = re.sub(r"\s+", " ", (s or "")).strip()
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+
+
+def _has_cf_clearance(cookies: Optional[list[dict]]) -> bool:
+    return any(isinstance(c, dict) and c.get("name") == "cf_clearance" and c.get("value")
+               for c in (cookies or []))
+
+
+def _detect_destination_block(
+    title: str,
+    html_str: str,
+    http_status: Optional[int] = None,
+    final_url: str = "",
+    *,
+    still_challenge: bool = False,
+) -> Optional[dict]:
+    """Return structured block info if the destination page is blocked or errored,
+    or None if the page represents genuine accessible content.
+
+    Returns dict keys: error_code, response_status, reason, hard_block, kind.
+    """
+    t = (title or "").strip()
+    tlow = t.lower()
+    h = html_str or ""
+    hlow = h.lower()
+    st = int(http_status) if isinstance(http_status, int) and http_status > 0 else 0
+
+    # Active Cloudflare challenge pages ('Just a moment...' / 'Performing security verification').
+    if still_challenge or _is_challenge_page_body(t, h):
+        # Don't hard-fail active Turnstile challenges while still within solve budget,
+        # unless explicitly inspected after timeout/still-challenge state.
+        if still_challenge:
+            return {
+                "error_code": "challenge_not_cleared",
+                "response_status": 403,
+                "reason": f"Cloudflare challenge page remained active ({t or 'Just a moment...'})",
+                "hard_block": False,
+                "kind": "cf_challenge",
+            }
+        # If called during normal check and _is_challenge_page_body matched, caller handles challenge loop.
+        return {
+            "error_code": "challenge_not_cleared",
+            "response_status": 403,
+            "reason": f"destination remained on Cloudflare challenge page ({t or 'Just a moment...'})",
+            "hard_block": False,
+            "kind": "cf_challenge",
+        }
+
+    # 1) Unambiguous DOM / CSS block markers (never appear on normal articles).
+    if "arm-block-card" in hlow or "access to this website is currently unavailable" in hlow:
+        return {
+            "error_code": "destination_blocked",
+            "response_status": 403,
+            "reason": "arm-block-card: Access to this website is currently unavailable.",
+            "hard_block": True,
+            "kind": "origin_block",
+        }
+    if ("cf-error-details" in hlow or "cf-error-code" in hlow
+            or "dns points to prohibited ip" in hlow):
+        return {
+            "error_code": "cloudflare_blocked",
+            "response_status": 403,
+            "reason": _short_text(t or "Cloudflare WAF / access block page"),
+            "hard_block": True,
+            "kind": "cf_block",
+        }
+    if any(m in hlow for m in ("problemloadingpage", "errorpagecontent", "errorfooter", "network-error", "tab-not-found")):
+        return {
+            "error_code": "destination_error",
+            "response_status": 502,
+            "reason": _short_text(t or "Browser network error page"),
+            "hard_block": False,
+            "kind": "network_error",
+        }
+
+    # 2) High-confidence block/error title match.
+    if t and _BLOCK_TITLE_RE.search(t):
+        if "just a moment" in tlow:
+            return {
+                "error_code": "challenge_not_cleared",
+                "response_status": 403,
+                "reason": f"destination remained on Cloudflare challenge page ({t})",
+                "hard_block": False,
+                "kind": "cf_challenge",
+            }
+        if any(k in tlow for k in (
+            "attention required", "you have been blocked", "sorry, you have been blocked",
+            "error 1020", "error 1015", "error 1016", "error 1006", "error 1009",
+            "dns points to prohibited",
+        )):
+            return {
+                "error_code": "cloudflare_blocked",
+                "response_status": 403,
+                "reason": f"Cloudflare block page: {t}",
+                "hard_block": True,
+                "kind": "cf_block",
+            }
+        if "access unavailable" in tlow or "access to this website is currently unavailable" in hlow:
+            return {
+                "error_code": "destination_blocked",
+                "response_status": 403,
+                "reason": f"destination returned '{t}' (access unavailable)",
+                "hard_block": True,
+                "kind": "origin_block",
+            }
+        if any(k in tlow for k in (
+            "access denied", "access forbidden", "access restricted", "access blocked",
+            "403 forbidden", "403 error", "401 unauthorized", "request blocked",
+            "request rejected", "request denied", "blocked by",
+            "not available in your country", "not available in your region",
+        )):
+            return {
+                "error_code": "destination_blocked",
+                "response_status": 403,
+                "reason": f"destination block page: '{t}'",
+                "hard_block": True,
+                "kind": "origin_block",
+            }
+        if "429" in tlow or "too many" in tlow:
+            return {
+                "error_code": "destination_rate_limited",
+                "response_status": 502,
+                "reason": f"destination rate-limited: '{t}'",
+                "hard_block": True,
+                "kind": "rate_limit",
+            }
+        if any(k in tlow for k in (
+            "502 bad gateway", "503 service unavailable", "504 gateway timeout",
+            "error 521", "error 522", "error 523", "error 524", "error 525", "error 526",
+            "connection timed out", "connection was reset", "server not found",
+            "server is not responding", "unable to connect", "secure connection failed",
+            "problem loading page",
+        )):
+            return {
+                "error_code": "destination_error",
+                "response_status": 502,
+                "reason": f"destination error page: '{t}'",
+                "hard_block": False,
+                "kind": "origin_error",
+            }
+        return {
+            "error_code": "destination_blocked",
+            "response_status": 403,
+            "reason": f"destination block/error title: '{t}'",
+            "hard_block": True,
+            "kind": "origin_block",
+        }
+
+    # 3) Short-page body block signatures (avoids false negatives on full articles).
+    if len(h) < 12000:
+        m = _SHORT_BLOCK_BODY_RE.search(h)
+        if m:
+            phrase = m.group(0)
+            if "checking if the site connection is secure" in phrase.lower():
+                return {
+                    "error_code": "challenge_not_cleared",
+                    "response_status": 403,
+                    "reason": "Cloudflare security verification did not clear",
+                    "hard_block": False,
+                    "kind": "cf_challenge",
+                }
+            return {
+                "error_code": "destination_blocked",
+                "response_status": 403,
+                "reason": f"destination block message: '{phrase}'",
+                "hard_block": True,
+                "kind": "origin_block",
+            }
+
+    # 4) Actual HTTP response status of the destination document.
+    if st >= 400:
+        if st in (401, 403, 451):
+            return {
+                "error_code": "destination_blocked",
+                "response_status": 403,
+                "reason": f"destination returned HTTP {st}" + (f" '{t}'" if t else ""),
+                "hard_block": True,
+                "kind": "origin_block",
+            }
+        if st == 429:
+            return {
+                "error_code": "destination_rate_limited",
+                "response_status": 502,
+                "reason": f"destination returned HTTP 429 Too Many Requests" + (f" '{t}'" if t else ""),
+                "hard_block": True,
+                "kind": "rate_limit",
+            }
+        if st >= 500:
+            return {
+                "error_code": "destination_error",
+                "response_status": 502,
+                "reason": f"destination returned HTTP {st}" + (f" '{t}'" if t else ""),
+                "hard_block": False,
+                "kind": "origin_error",
+            }
+        return {
+            "error_code": "destination_http_error",
+            "response_status": 502,
+            "reason": f"destination returned HTTP {st}" + (f" '{t}'" if t else ""),
+            "hard_block": True,
+            "kind": "http_error",
+        }
+
+    return None
+
+
+def _build_block_hint(
+    block_info: dict,
+    final_url: str,
+    title: str,
+    http_status: Optional[int],
+    cf_cleared: bool,
+) -> str:
+    host = ""
+    try:
+        host = urlparse(final_url).hostname or ""
+    except Exception:
+        pass
+    kind = block_info.get("kind") or ""
+    reason = block_info.get("reason") or ""
+    if kind == "cf_block":
+        return (
+            f"Cloudflare blocked access to {host or final_url} ({reason}). "
+            "Configure a residential egress proxy via per-request 'proxy' or SOLVER_PROXY env var."
+        )
+    if kind == "origin_block":
+        if cf_cleared:
+            return (
+                f"Cloudflare challenge cleared (cf_clearance issued), but the destination server "
+                f"({host or final_url}) blocked this IP with HTTP {http_status or 403} "
+                f"{repr(title) if title else '(blocked page)'}. "
+                "The origin server is likely blocking datacenter/VPS IPs. "
+                "Configure a residential egress proxy via per-request 'proxy' or SOLVER_PROXY env var, "
+                "or allow this server's IP on the destination site."
+            )
+        return (
+            f"Destination server ({host or final_url}) blocked access with HTTP {http_status or 403} "
+            f"{repr(title) if title else '(blocked page)'}. "
+            "The origin server may be blocking datacenter/VPS IPs or this request. "
+            "Configure a residential egress proxy via per-request 'proxy' or SOLVER_PROXY env var, "
+            "or allow this server's IP on the destination site."
+        )
+    if kind == "cf_challenge":
+        return (
+            "Cloudflare challenge page did not clear within the solve window. "
+            "Retry with a higher timeout or configure a residential egress proxy via 'proxy' / SOLVER_PROXY."
+        )
+    return (
+        f"Destination ({host or final_url}) returned an error response ({reason}). "
+        "Verify the target URL is reachable or configure an egress proxy via 'proxy' / SOLVER_PROXY."
+    )
+
+
 async def _extract_cookies(context, final_url: str, orig_url: str, req_id: str = "-") -> list[dict]:
     """Return first-party cookies matching final_url or orig_url, cf_clearance first."""
     if context is None or not hasattr(context, "cookies"):
@@ -773,7 +1120,8 @@ def _challenge_proxy() -> tuple[Optional[str], str]:
     return url, kind
 
 
-async def _solve_via_proxy(siteurl: str, req_id: str, timeout: int) -> Optional[dict]:
+async def _solve_via_proxy(siteurl: str, req_id: str, timeout: int,
+                          proxy: Optional[str] = None) -> Optional[dict]:
     url, kind = _challenge_proxy()
     if not url:
         return None
@@ -795,9 +1143,9 @@ async def _solve_via_proxy(siteurl: str, req_id: str, timeout: int) -> Optional[
         payload_base = {"cmd": "request.get", "maxTimeout": max(5000, timeout * 1000)}
 
     # Route the challenge fetch through the same egress proxy as the browser.
-    proxy = _solver_proxy()
-    if proxy:
-        payload_base["proxy"] = {"url": proxy}
+    eff_proxy = (proxy or "").strip() or _solver_proxy()
+    if eff_proxy:
+        payload_base["proxy"] = {"url": eff_proxy}
 
     loop = asyncio.get_event_loop()
     t0 = loop.time()
@@ -860,9 +1208,31 @@ async def _solve_via_proxy(siteurl: str, req_id: str, timeout: int) -> Optional[
         if b != -1 and c_ != -1:
             title = html_[b + 1:c_].strip()
 
+    raw_status = sol.get("status")
+    upstream_status = int(raw_status) if isinstance(raw_status, int) and raw_status > 0 else None
+    cf_cleared = _has_cf_clearance(cookies)
+    block_info = _detect_destination_block(title, html_, http_status=upstream_status, final_url=final_url)
+    if block_info is not None:
+        hint = _build_block_hint(block_info, final_url, title, upstream_status, cf_cleared)
+        raise DestinationBlockedError(
+            f"destination blocked access ({block_info['reason']}) at {final_url}",
+            error_code=block_info["error_code"],
+            http_status=upstream_status,
+            response_status=block_info["response_status"],
+            url=final_url,
+            title=title,
+            reason=block_info["reason"],
+            cf_cleared=cf_cleared,
+            hint=hint,
+        )
+
     user_agent = sol.get("userAgent") or sol.get("user_agent") or ""
-    _step(req_id, f"{kind} cleared ({loop.time() - t0:.1f}s, cookies={len(cookies)})")
+    _step(req_id, f"{kind} cleared ({loop.time() - t0:.1f}s, cookies={len(cookies)}, status={upstream_status})")
     return {
+        "cleared": True,
+        "blocked": False,
+        "upstream_status": upstream_status or 200,
+        "cf_cleared": cf_cleared,
         "url": final_url,
         "title": title,
         "user_agent": user_agent,
@@ -875,22 +1245,28 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                                  timeout: int = 45,
                                  proxy: Optional[str] = None) -> dict:
     """Open page, clear Cloudflare challenge (including interactive Turnstile),
-    follow client-side intermediate redirects, and return cookies + final html.
+    follow client-side intermediate redirects, verify the final destination is
+    genuinely accessible (not blocked / 4xx / 5xx), and return cookies + final html.
 
     proxy (optional, new): per-request egress — a short-lived camoufox dials
     through this URL instead of the shared warm browser, so callers can clear
     challenges from a residential exit when this box's IP is hard-blocked.
     """
+    install_playwright_transport_guard()
     proxy_url, proxy_kind = _challenge_proxy()
     if proxy_url:
         try:
-            result = await _solve_via_proxy(siteurl, req_id, timeout)
+            result = await _solve_via_proxy(siteurl, req_id, timeout, proxy=proxy)
             if result is not None:
                 return result
+        except DestinationBlockedError:
+            raise
         except Exception as e:
             log.warning("[%s] %s failed, falling back to camoufox: %s",
                         req_id, proxy_kind or "proxy", e)
 
+    eff_proxy = (proxy or "").strip() or _solver_proxy()
+    log.info("[%s] challenge start url=%s proxy=%s", req_id, siteurl, "configured" if eff_proxy else "direct")
     _step(req_id, f"opening tab -> {siteurl}")
     use_headed = (_headless_mode() is not True)
 
@@ -914,11 +1290,69 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
             (0, 0, disp_ctx.width, disp_ctx.height) if disp_ctx.display else None
         )
         reposition_checks = 0
+        cf_challenged_seen = False
+        cf_clear_logged = False
+        challenged_hosts: set[str] = set()
+        main_doc_responses: list[tuple[int, str, bool]] = []
+        last_landed_sig: Optional[tuple[int, str, str]] = None
+
+        def _on_response(resp):
+            nonlocal cf_challenged_seen
+            try:
+                req_obj = resp.request
+                if getattr(req_obj, "resource_type", "") != "document":
+                    return
+                if getattr(resp, "frame", None) != getattr(page, "main_frame", None):
+                    return
+                st = int(resp.status)
+                rurl = resp.url or ""
+                hdrs = getattr(resp, "headers", None) or {}
+                cf_hdr = str(hdrs.get("cf-mitigated") or "").lower()
+                is_cf = (cf_hdr == "challenge")
+                main_doc_responses.append((st, rurl, is_cf))
+                if is_cf:
+                    cf_challenged_seen = True
+                    try:
+                        h = urlparse(rurl).hostname
+                        if h:
+                            challenged_hosts.add(h)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        try:
+            page.on("response", _on_response)
+        except Exception:
+            pass
 
         async def _eval(js, cap=7):
             # Preserve the real exception. A navigation/context failure is not
             # evidence of a hung browser, and must not be replaced with None.
             return await bounded(page.evaluate(js), cap, "page_probe")
+
+        async def _current_http_status(cur_url: str) -> int:
+            # 1) Firefox PerformanceNavigationTiming.responseStatus matches the CURRENT document
+            #    (unaffected by earlier 403 CF challenge hops on the same tab).
+            try:
+                nav_st = await _eval(
+                    "() => { const n = performance.getEntriesByType('navigation')[0];"
+                    " return (n && typeof n.responseStatus === 'number' && n.responseStatus > 0)"
+                    " ? n.responseStatus : 0; }",
+                    cap=2.5,
+                )
+                if isinstance(nav_st, int) and nav_st > 0:
+                    return nav_st
+            except Exception:
+                pass
+            # 2) Fallback to latest recorded main-frame document response matching cur_url.
+            cur_base = (cur_url or "").split("#")[0]
+            for st, rurl, _ in reversed(main_doc_responses):
+                if not cur_base or (rurl or "").split("#")[0] == cur_base:
+                    return st
+            if main_doc_responses:
+                return main_doc_responses[-1][0]
+            return 0
 
         async def _with_x11_lock(coro):
             if disp_ctx.uses_shared_display:
@@ -976,6 +1410,33 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                     _step(req_id, f"dom click error: {e}")
             return False
 
+        async def _raise_blocked(block_info: dict, b_url: str, b_title: str, b_status: int):
+            cookie_ctx = getattr(page, "context", None) or browser_ctx
+            ck_list = await _extract_cookies(cookie_ctx, b_url or siteurl, siteurl, req_id=req_id)
+            cf_ok = _has_cf_clearance(ck_list)
+            eff_status = b_status if (b_status and b_status >= 400) else block_info["response_status"]
+            hint = _build_block_hint(block_info, b_url or siteurl, b_title, eff_status, cf_ok)
+            msg = (
+                f"destination blocked access (HTTP {eff_status}): "
+                f"{repr(b_title) if b_title else block_info['reason']} — {block_info['reason']} "
+                f"at {b_url or siteurl}"
+            )
+            log.warning(
+                "[%s] destination blocked http_status=%s code=%s title=%r cf_cleared=%s url=%s reason=%s",
+                req_id, eff_status, block_info["error_code"], b_title, cf_ok, (b_url or siteurl)[:140], block_info["reason"],
+            )
+            raise DestinationBlockedError(
+                msg,
+                error_code=block_info["error_code"],
+                http_status=eff_status,
+                response_status=block_info["response_status"],
+                url=b_url or siteurl,
+                title=b_title,
+                reason=block_info["reason"],
+                cf_cleared=cf_ok,
+                hint=hint,
+            )
+
         while loop.time() < deadline:
             now = loop.time()
 
@@ -991,7 +1452,7 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
             if _is_intermediate_redirect_url(cur_url):
                 if intermediate_since is None:
                     intermediate_since = now
-                    _step(req_id, f"intermediate redirect detected: {cur_url[:120]}")
+                    log.info("[%s] intermediate redirect detected: %s", req_id, cur_url[:120])
                 if (now - intermediate_since) < 12.0 and (deadline - now) > 0.6:
                     await asyncio.sleep(0.4)
                     continue
@@ -1078,6 +1539,15 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                 raise RuntimeError("page probe returned a non-boolean result")
 
             last_is_challenge = is_challenge
+            if is_challenge:
+                cf_challenged_seen = True
+                if cur_url:
+                    try:
+                        h = urlparse(cur_url).hostname
+                        if h:
+                            challenged_hosts.add(h)
+                    except Exception:
+                        pass
             if not is_challenge:
                 try:
                     _url = page.url or ""
@@ -1093,57 +1563,92 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                         continue
                     _url, _title, _html = "", "", ""
 
-                _body = f"{_title}\n{(_html or '')[:4000]}"
-                _err_page = _ERR_PAGE_RE.search(_body)
                 _still_chl = _is_challenge_page_body(_title, _html)
                 _inter_redir = _is_intermediate_redirect_html(_html, _url)
 
                 if _inter_redir:
                     if intermediate_since is None:
                         intermediate_since = loop.time()
-                        _step(req_id, f"intermediate redirect body detected on {_url[:120]}")
+                        log.info("[%s] intermediate redirect body detected on %s", req_id, _url[:120])
                     if (loop.time() - intermediate_since) < 12.0 and (deadline - loop.time()) > 0.6:
                         await asyncio.sleep(0.4)
                         continue
                 else:
                     intermediate_since = None
 
-                if (_url and not _url.startswith("about:")
-                        and _title
-                        and len(_html) > 150
-                        and not _err_page
-                        and not _still_chl
-                        and not _inter_redir):
-                    cleared = True
-                    break
-                if _err_page:
-                    _step(req_id, f"error page (not cleared): {_title!r} — proxy/nav issue")
-                    if not reloaded and (deadline - loop.time()) > 8.0:
-                        reloaded = True
-                        _step(req_id, f"reload retry after transient error page: {_title!r}")
-                        try:
-                            await bounded(
-                                page.reload(wait_until="commit", timeout=10_000),
-                                min(12.0, max(4.0, deadline - loop.time())),
-                                "page_reload",
-                            )
-                            if disp_ctx.display:
-                                await asyncio.to_thread(
-                                    position_browser_window, disp_ctx.display, disp_ctx.width, disp_ctx.height
-                                )
-                        except Exception as e:
-                            _step(req_id, f"error-page reload failed: {e}")
-                    elif reloaded:
-                        raise RuntimeError(f"destination returned error page: {_title!r}")
-                    attempts += 1
-                    await asyncio.sleep(0.5)
-                    continue
                 if _still_chl:
+                    cf_challenged_seen = True
                     last_is_challenge = True
+                    if _url:
+                        try:
+                            h = urlparse(_url).hostname
+                            if h:
+                                challenged_hosts.add(h)
+                        except Exception:
+                            pass
+                else:
+                    # Document is not an active CF challenge or intermediate redirect.
+                    # Read its real HTTP response status & check for block / error pages!
+                    _http_status = await _current_http_status(_url)
+                    _err_page = _ERR_PAGE_RE.search(f"{_title}\n{(_html or '')[:4000]}")
+                    _block_info = _detect_destination_block(
+                        _title, _html, http_status=_http_status, final_url=_url, still_challenge=False
+                    )
+                    landed_sig = (_http_status, _url, _title)
+                    if landed_sig != last_landed_sig and _url and not _url.startswith("about:"):
+                        last_landed_sig = landed_sig
+                        log.info("[%s] landed on HTTP %s %s title=%r", req_id, _http_status or "?", _url[:140], _title)
+
+                    if _block_info is not None or _err_page:
+                        if _block_info is None:
+                            _block_info = {
+                                "error_code": "destination_blocked",
+                                "response_status": 403,
+                                "reason": _short_text(_title or "error page"),
+                                "hard_block": True,
+                                "kind": "origin_block",
+                            }
+                        # Only transient 5xx / network errors get one reload retry;
+                        # hard blocks (403 Access unavailable / arm-block-card / CF 1020 / 429 / 404) fail fast!
+                        can_reload = (
+                            not _block_info.get("hard_block")
+                            and not reloaded
+                            and (deadline - loop.time()) > 8.0
+                        )
+                        if can_reload:
+                            reloaded = True
+                            log.info(
+                                "[%s] transient destination error (%s); retrying once via reload",
+                                req_id, _block_info["reason"],
+                            )
+                            try:
+                                await bounded(
+                                    page.reload(wait_until="commit", timeout=10_000),
+                                    min(12.0, max(4.0, deadline - loop.time())),
+                                    "page_reload",
+                                )
+                                if disp_ctx.display:
+                                    await asyncio.to_thread(
+                                        position_browser_window, disp_ctx.display, disp_ctx.width, disp_ctx.height
+                                    )
+                            except Exception as e:
+                                _step(req_id, f"error-page reload failed: {e}")
+                            attempts += 1
+                            await asyncio.sleep(0.5)
+                            continue
+                        await _raise_blocked(_block_info, _url, _title, _http_status)
+
+                    if (_url and not _url.startswith("about:")
+                            and _title
+                            and len(_html) > 150
+                            and not _inter_redir
+                            and (_http_status == 0 or (200 <= _http_status < 400))):
+                        cleared = True
+                        break
 
             attempts += 1
             if attempts == 1:
-                _step(req_id, "CF challenge detected, waiting for clear...")
+                log.info("[%s] CF challenge detected; clearing...", req_id)
 
             now = loop.time()
             # Fallback DOM/iframe click when visual X11 didn't find a widget (e.g. headless or custom DOM widget).
@@ -1189,7 +1694,7 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
             raise TimeoutError(f"challenge did not clear within {timeout}s")
 
         # Wait briefly (bounded by deadline) for the cleared destination document to finish loading
-        # so we return complete HTML rather than a partially parsed DOM.
+        # so we return complete HTML and final HTTP status rather than a partially parsed DOM.
         settle_deadline = min(deadline, loop.time() + 4.0)
         prev_len = -1
         stable_hits = 0
@@ -1239,15 +1744,54 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                     continue
                 raise
 
+        final_status = await _current_http_status(final_url)
         cookie_ctx = getattr(page, "context", None) or browser_ctx
         cookies = await _extract_cookies(cookie_ctx, final_url or siteurl, siteurl, req_id=req_id)
+        cf_cleared = _has_cf_clearance(cookies)
+        if cf_challenged_seen and cf_cleared and not cf_clear_logged:
+            cf_clear_logged = True
+            log.info("[%s] Cloudflare clearance obtained (cf_clearance issued, %.1fs)", req_id, loop.time() - t0)
 
-        _step(
-            req_id,
-            f"challenge cleared ({loop.time() - t0:.1f}s, visual_clicks={visual_clicks}, "
-            f"dom_clicks={dom_clicks}, url={final_url[:120]}, cookies={len(cookies)})",
+        # Final destination verification (second line of defense after settle / trailing redirect).
+        if _is_intermediate_redirect_html(html_, final_url):
+            raise DestinationBlockedError(
+                f"page remained on intermediate redirect ({final_url})",
+                error_code="destination_http_error",
+                http_status=final_status or None,
+                response_status=502,
+                url=final_url,
+                title=title,
+                reason="intermediate redirect did not complete",
+                cf_cleared=cf_cleared,
+                hint="Destination redirect did not finish before extraction.",
+            )
+        if _is_challenge_page_body(title, html_) or final_url.startswith("about:") or not title or len(html_) <= 150:
+            block_info = _detect_destination_block(
+                title, html_, http_status=final_status, final_url=final_url, still_challenge=_is_challenge_page_body(title, html_)
+            ) or {
+                "error_code": "destination_blocked",
+                "response_status": 502,
+                "reason": f"destination returned empty or incomplete page (title={title!r}, len={len(html_)})",
+                "hard_block": True,
+                "kind": "http_error",
+            }
+            await _raise_blocked(block_info, final_url, title, final_status)
+
+        final_block = _detect_destination_block(
+            title, html_, http_status=final_status, final_url=final_url, still_challenge=False
+        )
+        if final_block is not None:
+            await _raise_blocked(final_block, final_url, title, final_status)
+
+        log.info(
+            "[%s] challenge cleared and destination verified HTTP %s (%.1fs, url=%s, title=%r, cf_cleared=%s, cookies=%d)",
+            req_id, final_status or 200, loop.time() - t0, final_url[:120], title, cf_cleared, len(cookies),
         )
         return {
+            "cleared": True,
+            "blocked": False,
+            "upstream_status": final_status or 200,
+            "cf_cleared": cf_cleared,
             "url": final_url,
             "title": title,
             "user_agent": user_agent,
@@ -1262,7 +1806,9 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
     eff_timeout = max(6.0, float(timeout) - 0.5)
     parked_pool: Optional[BrowserSingleton] = None
     cam = None
+    browser = None
     page = None
+    challenge_pids: set[int] = set()
     async with _get_challenge_sem():
         if _pool is not None and not _pool.recovery_required and not getattr(_pool, "_closing", False):
             try:
@@ -1279,10 +1825,11 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                     disp=disp_ctx.display,
                     width=disp_ctx.width,
                     height=disp_ctx.height,
-                    proxy=proxy,
+                    proxy=eff_proxy,
                 )
                 cam = AsyncCamoufox(**cam_kwargs)
                 browser = await bounded(cam.__aenter__(), min(25, max(12, eff_timeout * 0.45)), "browser_launch")
+                challenge_pids = track_camoufox_pids(cam)
                 page = await bounded(browser.new_page(no_viewport=True), 12, "new_page")
                 if disp_ctx.display:
                     rect = await asyncio.to_thread(position_browser_window, disp_ctx.display, disp_ctx.width, disp_ctx.height)
@@ -1315,12 +1862,17 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                     await bounded(page.close(), 2, "page_close")
                 except Exception:
                     pass
-            if cam is not None:
-                try:
-                    await bounded(
-                        cam.__aexit__(None, None, None), 4, "browser_shutdown")
-                except Exception:
-                    pass
+            if cam is not None or browser is not None:
+                graceful, killed = await close_camoufox_cleanly(
+                    cam,
+                    browser,
+                    challenge_pids,
+                    stage="challenge_browser",
+                    browser_timeout=3.5,
+                    driver_timeout=2.0,
+                )
+                if not graceful and killed:
+                    log.debug("[%s] challenge browser cleanup force-killed pids=%s", req_id, killed)
             if parked_pool is not None:
                 parked_pool.schedule_rewarm()
 

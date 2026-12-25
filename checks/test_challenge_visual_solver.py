@@ -267,6 +267,182 @@ class VisualSolverOfflineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["url"], "https://odiadance.com/navratri-garba-night-guide/")
                 self.assertEqual(body["cookies"][0]["name"], "cf_clearance")
 
+    def test_detect_destination_block_rejects_arm_block_and_cf_blocks_but_allows_real_articles(self):
+        # Exact production blocked page from odiadance.com / alpha-redirect-connector.
+        arm_html = (
+            '<!DOCTYPE html><html lang="en"><head><title>Access unavailable</title></head>'
+            '<body><main class="arm-block-card"><p>Access to this website is currently unavailable.</p></main></body></html>'
+        )
+        info = solver._detect_destination_block("Access unavailable", arm_html, http_status=403,
+                                                 final_url="https://odiadance.com/navratri-garba-night-guide/")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["error_code"], "destination_blocked")
+        self.assertEqual(info["response_status"], 403)
+        self.assertTrue(info["hard_block"])
+        self.assertIn("arm-block-card", info["reason"])
+
+        # Soft-blocked 200 OK with Access unavailable title or arm-block-card must ALSO be rejected.
+        soft_info = solver._detect_destination_block("Access unavailable", "<html><title>Access unavailable</title><body>no</body></html>",
+                                                     http_status=200)
+        self.assertIsNotNone(soft_info)
+        self.assertEqual(soft_info["error_code"], "destination_blocked")
+
+        soft_card = solver._detect_destination_block("Blocked", arm_html, http_status=200)
+        self.assertIsNotNone(soft_card)
+        self.assertEqual(soft_card["error_code"], "destination_blocked")
+
+        # Cloudflare WAF / 1020 / Attention Required must be rejected.
+        cf_info = solver._detect_destination_block(
+            "Attention Required! | Cloudflare",
+            "<html><title>Attention Required! | Cloudflare</title><div id='cf-error-details'>error 1020</div></html>",
+            http_status=403,
+        )
+        self.assertIsNotNone(cf_info)
+        self.assertEqual(cf_info["error_code"], "cloudflare_blocked")
+        self.assertEqual(cf_info["response_status"], 403)
+
+        # HTTP 404 / 429 / 503 must never count as cleared 200.
+        self.assertEqual(solver._detect_destination_block("Not Found", "<html>" + "x" * 300 + "</html>", http_status=404)["error_code"], "destination_http_error")
+        self.assertEqual(solver._detect_destination_block("Too Many Requests", "<html>" + "x" * 300 + "</html>", http_status=429)["error_code"], "destination_rate_limited")
+        self.assertEqual(solver._detect_destination_block("Service Unavailable", "<html>" + "x" * 300 + "</html>", http_status=503)["error_code"], "destination_error")
+
+        # Active CF challenge ('Just a moment...') must be flagged as challenge_not_cleared.
+        chl_info = solver._detect_destination_block("Just a moment...", "<html>checking</html>", http_status=403, still_challenge=True)
+        self.assertIsNotNone(chl_info)
+        self.assertEqual(chl_info["error_code"], "challenge_not_cleared")
+
+        # Real 200 OK article (even one discussing "403 Forbidden" / "Access Denied"!) MUST pass.
+        article_html = (
+            "<html><head><title>How to Fix 403 Forbidden and Access Denied Errors in WordPress</title></head>"
+            "<body><article>" + ("<p>When your visitors see 403 forbidden or access denied, check file permissions.</p>" * 300)
+            + "</article></body></html>"
+        )
+        self.assertIsNone(solver._detect_destination_block(
+            "How to Fix 403 Forbidden and Access Denied Errors in WordPress",
+            article_html,
+            http_status=200,
+            final_url="https://example.com/fix-403-errors/",
+        ))
+        # Small valid 200 OK page (like example.com) MUST pass.
+        self.assertIsNone(solver._detect_destination_block(
+            "Example Domain",
+            "<html><head><title>Example Domain</title></head><body><h1>Example Domain</h1><p>Illustrative examples.</p></body></html>",
+            http_status=200,
+            final_url="https://example.com/",
+        ))
+
+    async def test_blocked_destination_returns_403_and_counts_error_not_challenge(self):
+        app = web.Application(middlewares=[service.auth_middleware])
+        app.router.add_post("/solve-challenge", service.handle_solve)
+        app.router.add_get("/stats", service.handle_stats)
+        fake_dns = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        blocked_err = solver.DestinationBlockedError(
+            "destination blocked access (HTTP 403): 'Access unavailable' — arm-block-card at https://odiadance.com/navratri-garba-night-guide/",
+            error_code="destination_blocked",
+            http_status=403,
+            response_status=403,
+            url="https://odiadance.com/navratri-garba-night-guide/",
+            title="Access unavailable",
+            reason="arm-block-card: Access to this website is currently unavailable.",
+            cf_cleared=True,
+            hint="Cloudflare cleared, but destination blocked this IP.",
+        )
+        saved_stats = dict(service._stats)
+        saved_events = list(service._events)
+        service._stats.update({"in_flight": 0, "solved": 0, "errors": 0, "challenges": 0})
+        service._events.clear()
+        try:
+            with patch.object(service, "API_KEY", ""), \
+                 patch.object(service.socket, "getaddrinfo", return_value=fake_dns), \
+                 patch.object(service, "solve_challenge_async", AsyncMock(side_effect=blocked_err)):
+                async with TestClient(TestServer(app)) as client:
+                    r = await client.post("/solve-challenge", json={"siteurl": "https://alpha-links.in/iPUx", "timeout": 45})
+                    self.assertEqual(r.status, 403)
+                    body = await r.json()
+                    self.assertEqual(body["error_code"], "destination_blocked")
+                    self.assertTrue(body["blocked"])
+                    self.assertFalse(body["cleared"])
+                    self.assertTrue(body["cf_cleared"])
+                    self.assertEqual(body["upstream_status"], 403)
+                    self.assertEqual(body["title"], "Access unavailable")
+                    self.assertIn("hint", body)
+                    self.assertNotIn("html", body)
+                    self.assertNotIn("cookies", body)
+
+                    st = await (await client.get("/stats")).json()
+                    self.assertEqual(st["challenges"], 0)
+                    self.assertEqual(st["errors"], 1)
+                    self.assertEqual(st["success_rate"], 0.0)
+                    self.assertEqual(st["events"][0]["status"], 403)
+                    self.assertIn("destination_blocked", st["events"][0]["summary"])
+
+            # Defense in depth: even if a solver returned blocked=True dict, service must NOT return 200 or count challenge.
+            with patch.object(service, "API_KEY", ""), \
+                 patch.object(service.socket, "getaddrinfo", return_value=fake_dns), \
+                 patch.object(service, "solve_challenge_async", AsyncMock(return_value={
+                     "blocked": True, "cleared": False, "error_code": "destination_blocked",
+                     "upstream_status": 403, "title": "Access unavailable",
+                     "url": "https://odiadance.com/navratri-garba-night-guide/",
+                 })):
+                async with TestClient(TestServer(app)) as client:
+                    r2 = await client.post("/solve-challenge", json={"siteurl": "https://odiadance.com/navratri-garba-night-guide/"})
+                    self.assertEqual(r2.status, 403)
+                    st2 = await (await client.get("/stats")).json()
+                    self.assertEqual(st2["challenges"], 0)
+                    self.assertEqual(st2["errors"], 2)
+        finally:
+            service._stats.clear()
+            service._stats.update(saved_stats)
+            service._events.clear()
+            service._events.extend(saved_events)
+
+    async def test_park_for_challenge_forces_cleanup_on_hung_exit_without_quarantine(self):
+        class HungCtx:
+            async def close(self):
+                await asyncio.Event().wait()
+            def on(self, *args):
+                pass
+
+        class HungMgr:
+            async def __aexit__(self, *args):
+                await asyncio.Event().wait()
+
+        killed_calls = []
+
+        async def fast_close(cam, browser, tracked_pids, **kw):
+            killed_calls.append((cam, browser, set(tracked_pids)))
+            return False, [99999]
+
+        pool = solver.BrowserSingleton(2)
+        pool.browser = HungCtx()
+        pool._camoufox = HungMgr()
+        pool._tracked_pids = {99999}
+        pool._profile_dir = "/tmp/fake_park_profile"
+        pool.generation = 1
+
+        with patch.object(solver, "close_camoufox_cleanly", fast_close):
+            parked = await pool.park_for_challenge()
+        self.assertTrue(parked)
+        self.assertEqual(len(killed_calls), 1)
+        self.assertIsNone(pool.browser)
+        self.assertIsNone(pool._camoufox)
+        self.assertFalse(pool._is_alive())
+        self.assertTrue(pool._parked_for_challenge)
+        self.assertFalse(pool.recovery_required)
+
+    async def test_playwright_transport_guard_prevents_invalid_state_error(self):
+        solver.install_playwright_transport_guard()
+        from playwright._impl._transport import PipeTransport
+        loop = asyncio.get_running_loop()
+        t = PipeTransport(loop)
+        t._stopped_future = loop.create_future()
+        t._stopped_future.cancel()
+        # Calling run() when _stopped_future is already cancelled must not raise InvalidStateError.
+        t._stopped = True
+        fake_proc = type("P", (), {"stdout": object(), "stdin": object(), "communicate": AsyncMock(return_value=(b"", b""))})()
+        t._proc = fake_proc
+        await t.run()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

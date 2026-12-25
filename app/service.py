@@ -19,10 +19,10 @@ from urllib.parse import urlparse
 from aiohttp import web
 
 from . import db
-from .lifecycle import bounded, BrowserOperationTimeout, BrowserUnavailable
+from .lifecycle import bounded, BrowserOperationTimeout, BrowserUnavailable, DestinationBlockedError
 from .solver import (get_pool, solve_async, solve_challenge_async,
                      solve_recaptcha_v3_async, solve_aws_token_async,
-                     _challenge_proxy)
+                     _challenge_proxy, _solver_proxy)
 
 
 # Source identity is read once; entrypoint verifies the manifest before import.
@@ -88,6 +88,9 @@ def _classify_error(exc: BaseException) -> tuple[str, str, int]:
     Hides Playwright/Camoufox internal stack traces from clients while
     keeping enough signal that callers can branch on the result.
     """
+    if isinstance(exc, DestinationBlockedError):
+        msg = str(exc).strip() or "destination blocked access"
+        return exc.error_code, msg, int(exc.response_status or 403)
     if isinstance(exc, BrowserUnavailable):
         return "browser_unavailable", "browser unavailable; inspect health before retrying", 503
     msg = str(exc).strip()
@@ -114,12 +117,28 @@ def _classify_error(exc: BaseException) -> tuple[str, str, int]:
 
 def _summary(body: dict) -> str:
     if "error" in body:
+        code = body.get("error_code") or ""
+        if (body.get("blocked")
+                or code in ("destination_blocked", "cloudflare_blocked",
+                            "destination_rate_limited", "destination_error",
+                            "destination_http_error", "challenge_not_cleared")):
+            bits = [f"error: {code or 'destination_blocked'}"]
+            details = []
+            if body.get("upstream_status") is not None:
+                details.append(f"HTTP {body['upstream_status']}")
+            if body.get("title"):
+                details.append(f"title={body['title']!r}")
+            if body.get("cf_cleared"):
+                details.append("cf_cleared=True")
+            return f"{bits[0]} ({', '.join(details)})" if details else bits[0]
         return f"error: {body['error']}"
     if "token" in body:
         t = body["token"]
         return f"token {t[:12]}...{t[-6:]} ({len(t)} chars)"
     if "title" in body:
         parts = [f"title={body.get('title')!r}"]
+        if body.get("upstream_status") is not None:
+            parts.append(f"http={body['upstream_status']}")
         if "cookies" in body:
             parts.append(f"cookies={len(body['cookies'])}")
         if "html" in body:
@@ -521,8 +540,28 @@ async def handle_solve(request: web.Request) -> web.Response:
         # the client gives up while the server keeps a worker slot busy.
         result = await bounded(run(rid, timeout), timeout + 15, "request_deadline")
         elapsed = time.time() - t0
-        _stats[counter] += 1
         body = result if isinstance(result, dict) else {"token": result}
+        if isinstance(body, dict) and (body.get("blocked") is True or body.get("cleared") is False):
+            # Defense in depth: never count a blocked/uncleared response as success.
+            _stats["errors"] += 1
+            code = body.get("error_code") or "destination_blocked"
+            err_status = 403 if code in ("destination_blocked", "cloudflare_blocked") else 502
+            err_body = {
+                "error": body.get("error") or "destination blocked access",
+                "error_code": code,
+                "blocked": True,
+                "cleared": False,
+                "cf_cleared": bool(body.get("cf_cleared")),
+                "url": body.get("url") or siteurl,
+                "title": body.get("title", ""),
+                "reason": body.get("reason", ""),
+                "hint": body.get("hint", ""),
+                "elapsed": round(elapsed, 2),
+            }
+            if body.get("upstream_status") is not None:
+                err_body["upstream_status"] = body.get("upstream_status")
+            return fail(err_status, err_body)
+        _stats[counter] += 1
         body = {**body, "elapsed": round(elapsed, 2)}
         _emit_end(rid, elapsed, 200, body)
         _record_event(path, 200, elapsed, siteurl, body)
@@ -537,6 +576,26 @@ async def handle_solve(request: web.Request) -> web.Response:
         elapsed = time.time() - t0
         _stats["errors"] += 1
         code, public_msg, status = _classify_error(exc)
+        if isinstance(exc, DestinationBlockedError):
+            log.warning(
+                "%s blocked rid=%s code=%s upstream_status=%s cf_cleared=%s url=%s detail=%s",
+                _short_ep(path), rid, code, exc.http_status, exc.cf_cleared, exc.url or siteurl, public_msg,
+            )
+            body = {
+                "error": public_msg,
+                "error_code": code,
+                "blocked": True,
+                "cleared": False,
+                "cf_cleared": bool(exc.cf_cleared),
+                "url": exc.url or siteurl,
+                "title": exc.title,
+                "reason": exc.reason,
+                "hint": exc.hint,
+                "elapsed": round(elapsed, 2),
+            }
+            if exc.http_status is not None:
+                body["upstream_status"] = exc.http_status
+            return fail(status, body)
         # Full detail to the server log; sanitised body to the client.
         log.exception("%s failed rid=%s code=%s", _short_ep(path), rid, code)
         body = {"error": public_msg, "error_code": code, "elapsed": round(elapsed, 2)}
@@ -613,6 +672,7 @@ async def handle_health(request: web.Request) -> web.Response:
     )
     body["browser_ready"] = browser_ok
     body["restart_required"] = bool(pool and pool.recovery_required)
+    body["egress_proxy"] = bool(_solver_proxy())
     if not browser_ok:
         body["status"] = "degraded"
     return web.json_response(body, status=200 if browser_ok else 503)

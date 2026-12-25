@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         xdotool \
         scrot \
         dbus \
+        procps \
         dumb-init \
         ca-certificates \
         fonts-liberation \
