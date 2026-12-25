@@ -612,7 +612,8 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
         attempts = 0
         clicks = 0
         last_click = 0.0
-        reloaded = False
+        reloads = 0
+        last_reload = t0
         # FIX(challenge-never-clears): the old loop clicked at most3 times
         # (0s/6s/12s — the first usually lands BEFORE the widget mounts, and
         # the last N seconds had no click at all), never retried the
@@ -624,8 +625,67 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
             # evidence of a hung browser, and must not be replaced with None.
             return await bounded(page.evaluate(js), cap, "page_probe")
 
+        probe_fails = 0
         while loop.time() < deadline:
-            is_challenge = await _eval(_IS_CHALLENGE_JS)
+            try:
+                is_challenge = await _eval(_IS_CHALLENGE_JS)
+                probe_fails = 0
+            except BrowserOperationTimeout as exc:
+                # FIX(page_probe-crash): CF challenge redirect loops wedge the
+                # main frame into a state where evaluate() never returns
+                # (observed: page permanently "navigating", every probe times
+                # out at the page_probe cap). The old code raised on the FIRST
+                # stall and failed the whole request — that is navigation
+                # churn, not a dead browser. Log the real exception (never
+                # mask it), attempt a bounded fresh navigation to break the
+                # loop, and keep polling until the request deadline.
+                probe_fails += 1
+                log.warning("[%s] page probe stalled (%d in a row): %s",
+                            req_id, probe_fails, exc)
+                if probe_fails in (4,):
+                    try:
+                        _step(req_id, "probe recovery: bounded fresh goto")
+                        await asyncio.wait_for(
+                            page.goto(siteurl, wait_until="domcontentloaded",
+                                      timeout=12_000),
+                            timeout=15)
+                    except Exception as re_exc:
+                        log.warning("[%s] probe recovery goto failed: %s",
+                                    req_id, re_exc)
+                if probe_fails == 2:
+                    # The current tab's main document can wedge permanently
+                    # (navigation never commits; goto inherits the wedge). A
+                    # FRESH TAB in the same browser/context escapes it: same
+                    # egress + cookies, clean frame. The wedged tab is left
+                    # open — it dies with the ephemeral browser in finally.
+                    try:
+                        _step(req_id, "probe recovery: fresh tab")
+                        fresh = await asyncio.wait_for(
+                            page.context.new_page(), timeout=10)
+                        page = fresh
+                        await asyncio.wait_for(
+                            page.goto(siteurl, wait_until="domcontentloaded",
+                                      timeout=15_000),
+                            timeout=18)
+                        _step(req_id, "probe recovery: fresh tab loaded")
+                    except Exception as re_exc:
+                        log.warning("[%s] fresh-tab recovery failed: %s",
+                                    req_id, re_exc)
+                await asyncio.sleep(0.5)
+                continue
+            except Exception as exc:
+                msg = str(exc).lower()
+                if any(h in msg for h in (
+                        "execution context was destroyed",
+                        "execution context is not available",
+                        "frame was detached",
+                        "navigation was interrupted")):
+                    # Context churn while CF reloads the challenge — transient.
+                    probe_fails += 1
+                    log.warning("[%s] probe navigation churn: %s", req_id, exc)
+                    await asyncio.sleep(0.5)
+                    continue
+                raise
             if not isinstance(is_challenge, bool):
                 raise RuntimeError("page probe returned a non-boolean result")
             if not is_challenge:
@@ -678,7 +738,10 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                         clicked = False
                     # 2) fallback: coordinates on the widget rect
                     if not clicked:
-                        rect = await _eval(_CF_WIDGET_RECT_JS)
+                        try:
+                            rect = await _eval(_CF_WIDGET_RECT_JS)
+                        except BrowserOperationTimeout:
+                            rect = None  # widget probe hit mid-navigation churn
                         if rect:
                             cx = rect["x"] + 28 + random.uniform(-3, 3)
                             cy = rect["y"] + rect["h"] / 2 + random.uniform(-3, 3)
@@ -698,12 +761,19 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                                       f"({clicks}/8, {deadline - now:.0f}s left)")
                     else:
                         last_click = now  # nothing to click yet — back off
-            # one reload mid-way: non-interactive JS challenges often clear
-            # on a fresh load even when the first pass stalls.
-            if (not reloaded and clicks >= 3
-                    and now - t0 > max(8.0, timeout * 0.4)):
-                reloaded = True
-                _step(req_id, "reload retry — challenge still up")
+            # Stall-based reloads. FIX(never-reloads): the old rule required
+            # clicks >= 3, but the managed challenge this service meets is
+            # NON-interactive (no CF iframe, no checkbox — clicks stay 0), so
+            # the reload never fired and the loop idled until the deadline.
+            # First reload only after the observed clear window (~46s) had its
+            # chance, then every ~35s, max 3 inside the budget.
+            if (reloads < 3
+                    and now - t0 > max(50.0, timeout * 0.55)
+                    and now - last_reload > 35.0):
+                reloads += 1
+                last_reload = now
+                _step(req_id, f"reload #{reloads} — challenge still up "
+                              f"({deadline - now:.0f}s left)")
                 try:
                     await asyncio.wait_for(
                         page.reload(wait_until="domcontentloaded", timeout=15_000),
@@ -776,7 +846,11 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
                 """duck-type of BrowserSingleton for run()'s cookie fetch"""
                 pass
             shim = _Shim()
-            shim.browser = browser
+            # FIX(cookie-fetch): run() calls pool.browser.cookies(), but a
+            # non-persistent playwright Browser has no .cookies() — only a
+            # BrowserContext does. page.context is the context this page was
+            # created in, so it works for ephemeral and persistent launches.
+            shim.browser = page.context
             return await run(page, shim)
         except Exception as e:
             _step(req_id, f"proxy egress failed ({e}) — falling back to "
@@ -817,12 +891,16 @@ async def solve_challenge_async(siteurl: str, req_id: str = "-",
         try:
             await page.goto(siteurl, wait_until="domcontentloaded", timeout=30_000)
         except Exception as e:
-            _step(req_id, f"initial goto failed: {e}")
+            # Visible at INFO: a stalled first navigation used to vanish into
+            # DEBUG-only _step, hiding the real cause behind "solve timeout".
+            log.warning("[%s] initial goto failed: %s", req_id, e)
 
         class _Shim:
             pass
         shim = _Shim()
-        shim.browser = browser
+        # FIX(cookie-fetch): see proxy branch — Browser has no .cookies();
+        # the page's BrowserContext does.
+        shim.browser = page.context
         return await run(page, shim)
     finally:
         if page is not None:

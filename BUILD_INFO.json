@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "release": "solver-runtime-v2",
-  "build_id": "be2e76a8d333439d",
+  "build_id": "3e921e614f13f024",
   "sources": {
     "Dockerfile": "1156ef2082d45ce7deeb08867e42811a99be118b8f79330b2a4be1fd1529bf5e",
     "entrypoint.sh": "5c0f62b781ed4b425060a9e3ffbffdf02e3f209f5ae6f9c1ef4cde9c29937cd0",
@@ -13,6 +13,6 @@
     "app/db.py": "3943156a7e429d1184ebf5a1cc6a37656891bd11cdd692f2702b099307841c7d",
     "app/lifecycle.py": "a66fe5afefb5402ed1899ceca83899926b7cc60b20e7d0964c866ad30a2426de",
     "app/service.py": "26765b92a69b836a258231fd9a458282713955f9468c61b718960ca3b80f6346",
-    "app/solver.py": "ee760c7ba5287ea5b591316d50f69d5b43f6e5d4c0c2fa3bdc688657c2212736"
+    "app/solver.py": "f4ec313487fec1fca49709770b41841e6583c0638c303b71ceb44be5d29e1c6d"
   }
 }
